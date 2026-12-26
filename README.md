@@ -197,7 +197,7 @@ internal/server      设备 HTTP API、配对/令牌、SSE、音频流
 internal/relay       Yamux 隧道 + 反向代理
 internal/webui       内嵌 PWA（static/）
 deploy/              OpenWrt procd 脚本、systemd unit、示例配置
-docs/                ARCHITECTURE.md / PROTOCOL.md / DEPLOY.md
+docs/                ARCHITECTURE.md / PROTOCOL.md / DEPLOY.md / CHANGXING60-RUNBOOK.md
 ```
 
 ## 状态与路线图

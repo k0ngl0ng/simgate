@@ -1,0 +1,267 @@
+# 畅行60 刷机 / 升级 / 迁移恢复手册
+
+> 记录当前设备的完整定制状态与恢复步骤，避免升级固件、重刷或给另一台畅行60部署时遗漏。
+> 记录时间：2026-12-26。
+
+## 1. 当前设备基线
+
+| 项 | 值 |
+|---|---|
+| 设备 | ZTE 7552N 畅行60（e5root，双槽） |
+| 固件 | `changxing60-r20261224.165618-gd5664e78-s70133a4f`（OpenWrt 25.12.5 / apk） |
+| 内核 | `6.18.54-changxing60-bringup4` |
+| 主机名 / 热点 | `Changxing-60` / `Changxing60-OpenWrt`（密码 `12345678`） |
+| 设备地址 | `192.168.9.1`（USB NCM 时为 `192.168.9.2/24`；热点 LAN 也是同网段） |
+| 登录 | SSH / LuCI / ttyd 均为 `root` / `root`；ttyd `:7681` |
+| 已装组件 | SIMGate 守护 + OpenClash（手动部署，apk 库无记录）+ e5 静音配置 + 防火墙 wan 区修正 |
+
+### 1.1 本机改过的配置（都在 `/etc/config`，安装器升级会保留）
+
+| 文件 | 改动 | 原因 |
+|---|---|---|
+| `firewall` | `wan` 区 `network` 必须含 `wan`、`wan_6`、`wan_cell`、`wan_wifi`；`masq=1` | fw4 只有 zone 匹配到实际上行接口才有 NAT/转发；缺 `wan_cell`/`wan_wifi` 时 WiFi 客户端「连上但没网」 |
+| `dhcp` | 运行 OpenClash 时为 `noresolv=1`、`server=127.0.0.1#7874` | 这是 OpenClash 正常行为；**OpenClash 不在时这两项会导致全设备 DNS 超时**，见 §3.4 |
+| `e5-plugin-phone` | `settings.ring_sound=0`、`ring_tone=call` | 关掉设备本体来电铃声，只让 iPhone 响 |
+| `e5-notify` | `sms.sound=0`（`vibrate=1` 保留） | 关掉设备本体短信提示音 |
+| `openclash` | `enable=1`、`config_path=/etc/openclash/config/kitty.yaml`、`smart_enable=1` 等 | OpenClash 运行时配置（含订阅与密钥，**不入库**） |
+| `network` | `wan_cell`（modemmanager，`device=unisoc-sipc`，metric 10）、`wan_wifi`（dhcp，metric 20） | 插卡/中继双上行；**保留 `wan_cell`/`wan_wifi` 命名**，兼容既有脚本 |
+
+### 1.2 设备上的持久备份（`/etc/e5` 在安装器保留清单内）
+
+| 文件 | 大小 | 内容 |
+|---|---|---|
+| `/etc/e5/simgate-backup.tar.gz` | 3.0 MB | `etc/config/` 全部、`etc/simgate/`（`state.json` + `tls/` CA 与证书）、`etc/sysupgrade.conf`、`etc/init.d/simgated`、`etc/rc.d/S95simgated`、`etc/rc.d/K10simgated`、`usr/bin/simgated` |
+| `/etc/e5/openclash-backup.tar.gz` | 22.7 MB | `etc/openclash/`（内核 `core/clash_meta`、`config/kitty.yaml`、自定义规则等）、`etc/config/openclash`、`etc/init.d/openclash` |
+
+> 注意：OpenClash 的 `/etc/openclash/clash` 软链是备份之后才补的，**不在 tar 里**；rootfs 侧的
+> `/usr/share/openclash`、`/usr/lib/lua/luci/controller/openclash.lua`、`/www/luci-static/resources/openclash`
+> 也不在 tar 里（来自 `openclash.ipk` 的 `data.tar.gz`），升级后需重装。
+>
+> 这两个 tar 含隐私（订阅、代理密码、SIMGate 客户端令牌/私钥），**不要提交到公开仓库**；建议另存一份到本机离线。
+
+### 1.3 SIMGate 运行信息
+
+- 二进制：`/usr/bin/simgated`（linux/arm64）
+- 启动脚本：`/etc/init.d/simgated`（procd，`START=95`，开机自启 `S95simgated`），实际命令：
+  ```
+  /usr/bin/simgated -modem e5 -listen 0.0.0.0:8080 -state /etc/simgate -name "Changxing-60" -mdns=false
+  ```
+- 同进程同时监听 HTTPS `:8443`（本地 CA 在 `/etc/simgate/tls/`：`ca.crt`、`ca.key`、`server.crt`、`server.key`；SAN 变化或 30 天内过期会自动签服务器证书，CA 不变）
+- 状态/配对客户端：`/etc/simgate/state.json`（恢复它旧配对继续有效，iOS 无需重新信任 CA）
+- 引导页：`http://192.168.9.1:8080/setup`；API：`:8080`；HTTPS：`:8443`
+- 生成配对码：`/usr/bin/simgated pair -ttl 3600`（默认 120 秒）
+- 日志：`logread -e simgated`
+- 诊断：`GET /api/v1/diag`（需 token）
+
+### 1.4 OpenClash 运行信息
+
+- 手动部署：apk 数据库**没有** `luci-app-openclash` 记录，`apk upgrade` 不会更新它，重刷必丢 rootfs 文件。
+- 依赖：`ruby ruby-yaml unzip luci-compat luci-lua-runtime`（实际解析约 402 个包）
+- 内核：`/etc/openclash/core/clash_meta`（Mihomo Meta `alpha-smart-gdaf3ad0`）；必须存在软链
+  `/etc/openclash/clash -> /etc/openclash/core/clash_meta`
+- 配置：`/etc/openclash/config/kitty.yaml`（订阅）与启用配置 `/etc/openclash/kitty.yaml`
+- 开机自启：`S99openclash`；Dashboard `:9090`；代理 `:7890`；透明代理/DNS 劫持 `:7874` / `:7892`
+- 每次启动会把 `dhcp` 的 `noresolv/server` 与 `firewall.openclash` include 写回，属正常现象。
+
+### 1.5 iOS App
+
+- 源码 `ios/`，CI `.github/workflows/ios.yml`（`macos-15-intel`）打未签名 IPA，版本 `MARKETING_VERSION` 在 pbxproj，构建号 = Actions run 序号。
+- 当前发布：**v0.7.0 (build 15)** — https://github.com/k0ngl0ng/simgate/releases/tag/v0.7.0
+- 本地 IPA 存档：`SIMGate-unsigned-ipa/SIMGate-0.7.0-build15.ipa`（已被 `.gitignore` 忽略，只通过 Release 分发）
+- Sideloadly 安装时 **Bundle ID 必须保持 `com.simgate.app`**（分享扩展是 `com.simgate.app.share`，改主 ID 扩展装不上）；免费 Apple ID 签名 7 天需重装。
+
+---
+
+## 2. 升级 / 重刷前（先做这 3 步）
+
+```sh
+# 1) 确认持久备份存在（没有就先做出来）
+ls -lh /etc/e5/*.tar.gz
+
+# 2) 记下当前关键配置哈希，升级后对比是否保留
+sha256sum /etc/config/firewall /etc/config/dhcp /etc/config/e5-plugin-phone \
+          /etc/config/e5-notify /etc/config/openclash > /tmp/before.sha256
+
+# 3) 把备份拷到本机留底（pscp 若报 sftp-server 不存在，用 plink 重定向）
+#    plink -pw root root@192.168.9.1 "cat /etc/e5/simgate-backup.tar.gz"   > simgate-backup.tar.gz
+#    plink -pw root root@192.168.9.1 "cat /etc/e5/openclash-backup.tar.gz" > openclash-backup.tar.gz
+```
+
+若备份不存在，重做：
+
+```sh
+# SIMGate（含全部 /etc/config 快照）
+tar -czf /etc/e5/simgate-backup.tar.gz \
+    etc/config etc/simgate etc/sysupgrade.conf \
+    etc/init.d/simgated etc/rc.d/S95simgated etc/rc.d/K10simgated usr/bin/simgated
+
+# OpenClash（配置 + 内核 + 启停脚本；不含 rootfs 侧文件）
+tar -czf /etc/e5/openclash-backup.tar.gz \
+    etc/openclash etc/config/openclash etc/init.d/openclash
+```
+
+### 升级固件（桌面安装器）
+
+- 工具：workspace `cx60/OpenWrt-Installer.py`（或 `OpenWrt-Installer.exe`、手机端 `OpenWrt-Tools.apk` 同入口）。
+- 本机 Python 依赖：`pip install --user paramiko`；运行建议 `PYTHONIOENCODING=utf-8`、`E5_TELNET_PASS=root`。
+- 命令：`python OpenWrt-Installer.py --update -y --no-pause`（选择固件 zip，如 `changxing60-openwrt-25.12.5-r20261224.165618-...zip`）。
+- `/sbin/sysupgrade` 是作者改写的 wrapper，拒绝刷写，不要直接 `sysupgrade`。
+- 安装器 `--update` 的保留清单是**写死在 `files/device-stage-part-update.sh` / `device-install-image.sh` 里的**：
+  `etc/config etc/shadow etc/passwd etc/group etc/dropbear etc/e5 etc/e5linux etc/uhttpd.crt/key etc/vnstat etc/e5-infoscreen etc/e5-sms etc/unisoc-modem etc/e5-sounds etc/e5-cpu-voltage.json etc/bluetooth`
+  —— **不读 `/etc/sysupgrade.conf`**。
+- 因此升级必然丢失：`/etc/simgate`、`/usr/bin/simgated`、`/etc/init.d/simgated`、`/etc/rc.d/S95simgated`、`/etc/sysupgrade.conf`，以及 OpenClash 的 rootfs 文件与 `/etc/init.d/openclash`；`/etc/config/*` 和 `/etc/e5/*.tar.gz` 保留。
+
+---
+
+## 3. 升级后恢复清单（按顺序执行）
+
+### 3.1 检查固件与保留项
+
+```sh
+uname -a; grep -E "DISTRIB_(RELEASE|REVISION)" /etc/openwrt_release
+ls -lh /etc/e5/*.tar.gz
+sha256sum -c /tmp/before.sha256   # 若有保存，应全部 OK（dhcp 若 OpenClash 已启动可能不同）
+uci show firewall | grep -A3 "zone\[1\]"   # 确认 wan zone 仍含 wan_cell wan_wifi
+cat /etc/config/e5-plugin-phone; uci show e5-notify | grep -E "sound|vibrate"
+```
+
+### 3.2 恢复 SIMGate（从 `/etc/e5/simgate-backup.tar.gz` 选择性解包）
+
+```sh
+tar -xzf /etc/e5/simgate-backup.tar.gz -C / \
+    etc/simgate etc/sysupgrade.conf \
+    etc/init.d/simgated etc/rc.d/S95simgated etc/rc.d/K10simgated usr/bin/simgated
+chmod +x /usr/bin/simgated /etc/init.d/simgated
+/etc/init.d/simgated enable
+/etc/init.d/simgated start
+sleep 1; logread -e simgated | tail -20
+```
+
+> **不要整包 `tar -xzf ... -C /`**：包里有 `etc/config/` 快照，整包解压会把之后的配置（如新的 OpenClash 配置）覆盖回备份时状态。
+
+验证：
+
+```sh
+ps w | grep simgated
+curl -s http://127.0.0.1:8080/api/v1/info
+curl -s -o /dev/null -w '%{http_code}\n' https://127.0.0.1:8443/setup
+# 旧客户端令牌有效（把 TOKEN 换成手机/PC 的）
+curl -s -H "Authorization: Bearer $TOKEN" http://192.168.9.1:8080/api/v1/status
+```
+
+旧 CA 和 `state.json` 都恢复了 → iPhone 无需重新装证书，直接打开 App 可用。
+
+### 3.3 恢复 OpenClash
+
+`/etc/config/openclash` 已在（升级保留），但 rootfs 文件没了，需要按下面顺序重建：
+
+```sh
+# a) 依赖（提示已安装就跳过）
+apk update && apk add ruby ruby-yaml unzip luci-compat luci-lua-runtime
+
+# b) 从 openclash.ipk 解出 data.tar.gz 并铺到根（workspace: cx60/oc/openclash.ipk，用 plink cat 上传到 /tmp）
+cd /tmp && rm -rf ocpkg && mkdir ocpkg && cd ocpkg
+tar -xzf /tmp/openclash.ipk 2>/dev/null || tar -xzf /tmp/openclash.ipk ./data.tar.gz
+# 若 data.tar.gz 内含 etc/config/openclash，先备份现有配置再铺
+cp /etc/config/openclash /tmp/openclash.config.keep 2>/dev/null
+tar -xzf data.tar.gz -C /
+cp /tmp/openclash.config.keep /etc/config/openclash 2>/dev/null
+
+# c) 从备份恢复配置、内核、规则（覆盖 /etc/openclash 与 init.d）
+tar -xzf /etc/e5/openclash-backup.tar.gz -C / etc/openclash etc/config/openclash etc/init.d/openclash
+
+# d) 补软链（备份里没有）
+ln -sf /etc/openclash/core/clash_meta /etc/openclash/clash
+
+# e) 启停
+chmod +x /etc/init.d/openclash /etc/openclash/core/clash_meta
+/etc/init.d/openclash enable
+/etc/init.d/openclash start
+sleep 3; ps w | grep -E "clash|openclash"
+```
+
+验证：
+
+```sh
+netstat -lntp 2>/dev/null | grep -E ":(7890|7892|7874|9090)\b"
+# 代理实际可用（账号密码见 /etc/config/openclash 的 authentication；此处不写明文）
+curl -s -o /dev/null -w '%{http_code}\n' -x http://Clash:<密码>@127.0.0.1:7890 https://www.google.com
+nft list ruleset | grep -c openclash       # 透明代理规则存在（>0）
+# LuCI 能看到 OpenClash 菜单（登录后）；若菜单 404：
+rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null
+/etc/init.d/rpcd restart; /etc/init.d/uhttpd restart
+```
+
+### 3.4 防火墙 / DNS（升级后最容易踩的两个坑）
+
+```sh
+# 防火墙 wan 区必须匹配实际接口
+uci show firewall | grep -A4 "zone\[1\]"
+# 期望 network='wan' 'wan_6' 'wan_cell' 'wan_wifi'，masq='1'；不对就补：
+#   uci add_list firewall.@zone[1].network='wan_cell'
+#   uci add_list firewall.@zone[1].network='wan_wifi'
+#   uci set firewall.@zone[1].masq='1'; uci commit firewall; /etc/init.d/firewall restart
+fw4 check
+```
+
+**DNS 死端口陷阱**：如果 OpenClash 没启动/已被移除，而 `dhcp` 里仍有 `noresolv=1` + `server=127.0.0.1#7874`，dnsmasq 会把所有查询转给无人监听的 7874，表现为「WiFi 连上但全部超时」：
+
+```sh
+# 方案 A：启动 OpenClash（运行时会自己接管 DNS）
+# 方案 B：暂时不用 OpenClash，清掉劫持
+uci -q delete dhcp.@dnsmasq[0].noresolv
+uci -q delete dhcp.@dnsmasq[0].server
+uci set dhcp.@dnsmasq[0].resolvfile='/tmp/resolv.conf.d/resolv.conf.auto'
+uci commit dhcp; /etc/init.d/dnsmasq restart
+# 同时清理 OpenClash 的防火墙 include 残留（若 OpenClash 没在跑）
+uci -q delete firewall.openclash; uci commit firewall; /etc/init.d/firewall restart
+```
+
+自检：`nslookup baidu.com 192.168.9.1`、`ping -c1 223.5.5.5`、从手机浏览器打开网页。
+
+### 3.5 端到端验收
+
+```sh
+# 设备侧
+/usr/bin/simgated version
+curl -s http://127.0.0.1:8080/api/v1/info
+mmcli -m 0 --signal-get 2>/dev/null | head -3       # 有卡时应有信号
+# 通话流程（把 TOKEN 换成有效的）
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     -d '{"to":"10010"}' http://192.168.9.1:8080/api/v1/call
+# 接通后查 status 拿 call id，发 DTMF 1，再挂断
+curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+     -d '{"id":"<call-id>","digit":"1"}' http://192.168.9.1:8080/api/v1/call/dtmf
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+     "http://192.168.9.1:8080/api/v1/call/hangup?id=<call-id>"
+```
+
+iPhone 侧：连热点 → 打开 SIMGate → 「设置 → 关于」应为 `0.7.0 / 15` → 拨 10010 测双向语音、静音、免提、DTMF 键盘 → 来电测锁屏/后台全屏（CallKit，设置可开关）→ 发一条短信 / 收一条短信 → 联系人页授权读通讯录 → 系统通讯录「共享联系人 → SIMGate」。
+
+---
+
+## 4. 给另一台畅行60从零部署
+
+1. **刷 OpenWrt**：用 `OpenWrt-Installer.py`（桌面/手机安装器）选固件 zip 走 `--reinstall-part` / `--part`；槽位由安装器按 `ro.boot.slot_suffix` 动态判定；BROM 解锁、清 userdata 后需重新开 USB 调试并授权 Magisk（详见 `cx60/START-HERE.md`）。
+2. **基础**：确认热点/LAN `192.168.9.1`、SSH root、`wan_cell`/`wan_wifi` 命名；补防火墙 wan 区（§3.4）。
+3. **OpenClash**：按 §3.3 从 `cx60/oc/openclash.ipk` + 自己的订阅（`kitty.yaml` 不入库，需自行导出/导入）部署；补依赖与软链；导入后确认 `enable=1`、`smart_enable=1`。
+4. **e5 本机静音**：写 `/etc/config/e5-plugin-phone`（`ring_sound=0`、`ring_tone=call`）与 `/etc/config/e5-notify`（`sms.sound=0`、`vibrate=1`）。
+5. **SIMGate**：交叉编译或取 `bin/simgated-linux-arm64` → `/usr/bin/simgated`；`deploy/simgated.init` → `/etc/init.d/simgated`（改 `-name`）；`/etc/init.d/simgated enable && start`；`simgated pair -ttl 3600` 生成配对码。
+6. **持久备份**：按 §2 生成 `/etc/e5/simgate-backup.tar.gz` 与 `/etc/e5/openclash-backup.tar.gz`（新设备的 CA/令牌不同，不要直接套用旧设备的备份，除非就是想克隆旧设备 —— 克隆后旧 iPhone 的 App 直接可用）。
+7. **iPhone**：装 Release 页的 `SIMGate-<ver>-build<N>.ipa`（Sideloadly，Bundle ID `com.simgate.app`）→ 连新设备热点 → 打开 App 引导/配对。**新设备是新 CA**：需按 App 提示重新信任（旧的 `SIMGate Local CA` 描述文件删掉再装新的），并重新配对。
+
+---
+
+## 5. 易遗漏点速查
+
+- [ ] 安装器升级**不读** `/etc/sysupgrade.conf`；真正兜底的是 `/etc/e5/*.tar.gz`（因为 `/etc/e5` 在保留清单里）。
+- [ ] 升级后 `/etc/simgate`、`/usr/bin/simgated`、`/etc/init.d/simgated` 一定没了 → 从 tar 选择性恢复并 `enable`。
+- [ ] OpenClash 配置在，但 **rootfs 文件 + init.d + clash 软链**不在 → 需重装 ipk 文件层 + `ln -sf` + `apk add` 依赖。
+- [ ] 防火墙 `wan` 区缺 `wan_cell`/`wan_wifi` → 有信号但客户端没网（NAT 不生效）。
+- [ ] OpenClash 未运行时 `dhcp` 的 `noresolv=1` / `127.0.0.1#7874` 会让全设备 DNS 超时。
+- [ ] OpenClash 手动安装不在 apk 库，升级不会跟随；每次固件升级后重装。
+- [ ] 不要手动停 `e5-voice-audio` 或乱开 `hw:0,9/18/5`，DSP 卡死只能重启。
+- [ ] Sideloadly 的 Bundle ID 保持 `com.simgate.app`；免费签名 7 天过期需重装（配对状态保留）。
+- [ ] 旧设备换新设备（非克隆）：新 CA 要重新信任并重新配对；SIMGate token/配对码从新设备 `simgated pair` 取。
+- [ ] `/etc/e5/*.tar.gz`、`kitty.yaml`、OpenClash 密码、SIMGate `state.json`/`ca.key` 均含敏感信息，**不要进公开仓库**。
+- [ ] 本机工作区资料：`cx60/oc/openclash.ipk`、`cx60/OpenWrt-Installer.py`、`cx60/files/`（安装器脚本与保留清单）、`cx60/START-HERE.md`、`bk-first/bk-first.tar.gz`（旧设备备份）、`simgate/SIMGate-unsigned-ipa/`（IPA 存档）。

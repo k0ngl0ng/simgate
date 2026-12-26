@@ -223,3 +223,9 @@ e5 后端 `GET /api/v1/info` 返回 `"audio": true`（检测到 `arecord/aplay/a
 - 通话期间设备本体喇叭/听筒被静音，声音只在 iPhone；挂断后恢复。
 - 来电时 PWA 会响铃（WebAudio 880 Hz 蜂鸣每 2.4 s 重复 + 振动 + 切到通话页）；页面在后台或 SSE 断开时靠 5 s 轮询 `status` 兜底，所以「添加到主屏幕」并保持页面/后台存活更可靠。
 - 实测（PC 经 LAN，2026-12-26）：下行 6 s 收 93 KB 有效语音、上行写 15×1280 B 全 200、挂断后 `ps` 无残留 taps、混音器恢复、`e5-audio-dsp status` running。iPhone 实机双向通话待用户试听确认。
+
+---
+
+## 畅行60 刷机 / 升级 / 迁移恢复
+
+升级固件或给另一台畅行60部署时，按 [`CHANGXING60-RUNBOOK.md`](CHANGXING60-RUNBOOK.md) 的清单执行：升级前备份与哈希记录、升级后 SIMGate 恢复、OpenClash 重装、防火墙 `wan` 区与 DNS 死端口排查、验收命令。
