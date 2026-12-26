@@ -6,3 +6,5 @@ simgate-state/
 *.exe
 *.zip
 .DS_Store
+*.ipa
+SIMGate-unsigned-ipa/

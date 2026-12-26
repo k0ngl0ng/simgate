@@ -92,7 +92,7 @@ simgated -listen :8080 -modem at -at /dev/ttyUSB2 -audio-in hw:0,0 -audio-out hw
 - 语音：`AVAudioEngine` + `.voiceChat`（回声消除），麦克风 8 kHz Int16 上行、下行转 Float 实时播放，自动在通话 `active` 后建立并重试；
 - 证书：App 自动从 `http://<设备>:8080/ca.crt` 下载设备本地 CA 并在 `URLSession` 内固定，**无需在 iPhone 安装信任描述文件**；
 - 后台：`UIBackgroundModes: audio` + 静音循环保活，锁屏/后台也能收到 `call.update` 响铃（彻底杀进程后不行，无 Push 服务器）；新短信/未接来电用本地通知；
-- 安装：有 Mac 直接用 Xcode 跑（免费 Apple ID 7 天签名）；没有 Mac 可把仓库推到 GitHub，用 `.github/workflows/ios.yml` 构建未签名 IPA，再用 Windows 上的 Sideloadly 侧载。详见 [`ios/README.md`](ios/README.md)。
+- 安装：有 Mac 直接用 Xcode 跑（免费 Apple ID 7 天签名）；没有 Mac 用 GitHub Actions（`.github/workflows/ios.yml`，已实测在 `macos-15-intel` 构建成功，约 2 分钟）产出未签名 IPA，再用 Windows 上的 Sideloadly 侧载。仓库：<https://github.com/k0ngl0ng/simgate>，详见 [`ios/README.md`](ios/README.md)。
 
 ### 长行 60 / E5 厂商固件（`-modem e5`）
 

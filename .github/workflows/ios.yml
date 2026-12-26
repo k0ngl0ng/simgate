@@ -4,11 +4,13 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - 'ios/**'
+      - 'ios/SIMGate/**'
+      - 'ios/SIMGate.xcodeproj/**'
       - '.github/workflows/ios.yml'
 
 jobs:
   build:
+    # Intel runner starts almost immediately; macos-15 (arm64) often sat 15 min then got cancelled
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4

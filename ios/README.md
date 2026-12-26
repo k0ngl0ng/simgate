@@ -40,20 +40,26 @@ ios/
    - 免费 Apple ID 的签名 **7 天过期**，过期后重新 Run 一次即可；付费开发者账号（$99/年）为 1 年。
    - 美版有锁机只锁运营商，不影响 WiFi、蓝牙和侧载 App；不需要插 SIM 卡。
 
-## 没有 Mac（Windows 侧载）
+## 没有 Mac（GitHub Actions 构建 + Windows 侧载）
 
-仓库自带 GitHub Actions 工作流 `.github/workflows/ios.yml`，自动构建**未签名 IPA**：
+仓库自带 GitHub Actions 工作流 `.github/workflows/ios.yml`，自动构建**未签名 IPA**（已实测：`macos-15-intel` 上约 2 分钟构建出 arm64 `SIMGate-unsigned.ipa`）。
 
-1. 把项目推到 GitHub（公开或私有均可），打开仓库 **Actions → Build iOS unsigned IPA → Run workflow**。
-2. 等构建完成，下载 artifact `SIMGate-unsigned-ipa`（里面是 `SIMGate-unsigned.ipa`）。
-3. Windows 上安装 [Sideloadly](https://sideloadly.io/)（另需安装 Apple Devices 或 iTunes 驱动），连接 iPhone：
-   - 把 IPA 拖进 Sideloadly；
-   - Apple Account 填你的 Apple ID（免费账号即可）；
-   - 可自定义 Bundle ID，点 Start 安装；
-   - 首次运行前在 iPhone **设置 → 通用 → VPN与设备管理** 信任开发者，并打开开发者模式。
+1. 仓库：<https://github.com/k0ngl0ng/simgate>（修改 `ios/` 后 push 会自动触发，也可在 **Actions → Build iOS unsigned IPA → Run workflow** 手动触发）。
+2. 等构建变绿，进入该次运行页面底部 **Artifacts**，下载 `SIMGate-unsigned-ipa` 并解压得到 `SIMGate-unsigned.ipa`；或命令行：
+
+   ```sh
+   gh run download -R k0ngl0ng/simgate -n SIMGate-unsigned-ipa
+   ```
+3. Windows 上安装 [Sideloadly](https://sideloadly.io/)（另需安装 Apple Devices 或 iTunes 驱动），数据线连接 iPhone：
+   - 把 `SIMGate-unsigned.ipa` 拖进 Sideloadly；
+   - **Apple Account** 填你的 Apple ID（免费账号即可，建议用专门的小号）；
+   - 可自定义 Bundle ID，点 **Start** 开始签名安装（Sideloadly 会提示输入 Apple ID 密码/验证码，仅用于本机签名）；
+   - 首次运行前在 iPhone **设置 → 通用 → VPN与设备管理** 信任你的开发者证书，并在 **设置 → 隐私与安全性 → 开发者模式** 打开开发者模式（iOS 16+，需重启一次）。
 4. 也可以用 AltStore / Ivy 等侧载工具，原理相同（用你的 Apple ID 对未签名 IPA 重签）。
 
-> 免费账号签名 7 天到期，到期后用 Sideloadly 重新安装一次（App 内已保存的配对令牌不会丢，但建议保留配对码或重新生成）。
+> 免费账号签名 7 天到期，到期后用 Sideloadly 重新安装一次即可（App 内已保存的配对令牌不会丢，但设备端重新生成配对码更省事）。
+>
+> 注意：`runs-on` 用的是 `macos-15-intel`。GitHub 免费的 arm64 macOS 运行器（`macos-15`）经常排队十几分钟后被取消（"job was not acquired by Runner"），Intel 运行器几乎立刻可用，而构建 iOS App 不需要 Apple Silicon。
 
 ## 首次配对
 
