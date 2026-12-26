@@ -1,0 +1,713 @@
+import Foundation
+import SwiftUI
+import AVFoundation
+
+enum ConnectionState: Equatable {
+    case connecting
+    case online
+    case offline(String)
+
+    var isOnline: Bool {
+        if case .online = self { return true }
+        return false
+    }
+
+    var isOffline: Bool {
+        if case .offline = self { return true }
+        return false
+    }
+
+    var text: String {
+        switch self {
+        case .connecting: return "正在连接…"
+        case .online: return "在线"
+        case .offline(let msg): return msg.isEmpty ? "离线" : "离线 · \(msg)"
+        }
+    }
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+    // UI state
+    @Published var paired = false
+    @Published var info: DeviceInfo?
+    @Published var status: StatusResponse?
+    @Published var connection: ConnectionState = .connecting
+    @Published var sms: [SMS] = []
+    @Published var calls: [Call] = []
+    @Published var focusCall: Call?
+    @Published var callScreenPresented = false
+    @Published var history: [HistoryEntry] = []
+    @Published var lastError: String?
+    @Published var pairing = false
+    @Published var baseURLText = "https://192.168.9.1:8443"
+    @Published var keepAliveEnabled = true
+    @Published var audioNotice: String?
+
+    let callAudio = CallAudio()
+    private let ringer = Ringer()
+    private let keepAlive = KeepAlive()
+
+    private var api: APIClient?
+    private var eventsTask: Task<Void, Never>?
+    private var pollTask: Task<Void, Never>?
+    private var audioTask: Task<Void, Never>?
+    private var audioCallID: String?
+    private var audioUnavailableCallID: String?
+
+    // SMS bookkeeping
+    private var knownSMSIDs: Set<String> = []
+    private var smsInitialized = false
+
+    // Call bookkeeping
+    private var liveCallIDs: Set<String> = []
+    private var callInfoMap: [String: Call] = [:]
+    private var connectedForCall: [String: Date] = [:]
+    private var historyRecorded: Set<String> = []
+    private var declinedIDs: Set<String> = []
+    private var ringingCallID: String?
+
+    private var isAppActive = true
+    private var booted = false
+
+    private let historyKey = "simgate.history"
+    private let keepAliveKey = "simgate.keepAlive"
+
+    // MARK: - Init / persistence
+
+    init() {
+        if let data = UserDefaults.standard.data(forKey: "simgate.history"),
+           let list = try? JSONDecoder().decode([HistoryEntry].self, from: data) {
+            history = list
+        }
+        if UserDefaults.standard.object(forKey: "simgate.keepAlive") != nil {
+            keepAliveEnabled = UserDefaults.standard.bool(forKey: "simgate.keepAlive")
+        }
+        keepAlive.enabled = keepAliveEnabled
+
+        if let base = Keychain.string("base"), let token = Keychain.string("token"),
+           !base.isEmpty, !token.isEmpty {
+            let ca = Keychain.get("ca")
+            baseURLText = base
+            api = APIClient(base: base, token: token, ca: ca)
+            paired = true
+        }
+        Notifier.shared.requestPermission()
+    }
+
+    private func saveHistory() {
+        if let data = try? JSONEncoder().encode(history) {
+            UserDefaults.standard.set(data, forKey: historyKey)
+        }
+    }
+
+    // MARK: - Boot & loops
+
+    func boot() async {
+        guard paired, let api else { return }
+        guard !booted else { return }
+        booted = true
+        _ = api
+        startLoops()
+        await refreshAll()
+        if keepAliveEnabled { keepAlive.start() }
+    }
+
+    func scenePhaseChanged(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            isAppActive = true
+            guard paired else { return }
+            Task { await refreshAll() }
+            if keepAliveEnabled && focusCall == nil && ringingCallID == nil {
+                keepAlive.start()
+            }
+        case .background:
+            isAppActive = false
+            if keepAliveEnabled && focusCall == nil && ringingCallID == nil {
+                keepAlive.start()
+            }
+        default:
+            break
+        }
+    }
+
+    private func startLoops() {
+        eventsTask?.cancel()
+        pollTask?.cancel()
+        eventsTask = Task { [weak self] in await self?.eventLoop() }
+        pollTask = Task { [weak self] in await self?.pollLoop() }
+    }
+
+    private func eventLoop() async {
+        while !Task.isCancelled {
+            guard let api else { return }
+            var reason = "事件流已断开"
+            do {
+                for try await ev in api.events() {
+                    if Task.isCancelled { return }
+                    connection = .online
+                    handleEvent(ev)
+                }
+            } catch {
+                reason = Self.shortError(error)
+            }
+            if Task.isCancelled { return }
+            if !connection.isOffline {
+                connection = .offline(reason)
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
+    }
+
+    private func pollLoop() async {
+        var tick = 0
+        while !Task.isCancelled {
+            if paired {
+                await refreshStatus()
+                if tick % 3 == 0 { await refreshSMS() }
+                if tick % 6 == 0 { await refreshInfo() }
+            }
+            tick += 1
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+        }
+    }
+
+    // MARK: - Refresh
+
+    func refreshAll() async {
+        await refreshInfo()
+        await refreshStatus()
+        await refreshSMS()
+    }
+
+    func refreshInfo() async {
+        guard let api else { return }
+        do {
+            info = try await api.info()
+        } catch {
+            // /info is unauthenticated; connectivity is tracked by refreshStatus.
+        }
+    }
+
+    func refreshStatus() async {
+        guard let api else { return }
+        do {
+            let r = try await api.status()
+            connection = .online
+            status = r
+            applyCalls(r.calls)
+        } catch let e as APIError where e.status == 401 {
+            handleUnauthorized()
+        } catch {
+            if connection.isOnline || connection == .connecting {
+                connection = .offline(Self.shortError(error))
+            }
+        }
+    }
+
+    func refreshSMS() async {
+        guard let api else { return }
+        do {
+            let list = try await api.smsList()
+            applySMSList(list)
+        } catch let e as APIError where e.status == 401 {
+            handleUnauthorized()
+        } catch {
+            // Ignore transient failures; next poll retries.
+        }
+    }
+
+    // MARK: - SMS
+
+    private func applySMSList(_ list: [SMS]) {
+        if !smsInitialized {
+            smsInitialized = true
+            knownSMSIDs = Set(list.map { $0.id })
+            sms = list.sorted { $0.date > $1.date }
+            return
+        }
+        for m in list where !knownSMSIDs.contains(m.id) {
+            mergeSingleSMS(m)
+        }
+    }
+
+    private func mergeSingleSMS(_ m: SMS) {
+        if knownSMSIDs.contains(m.id) {
+            if !sms.contains(where: { $0.id == m.id }) {
+                sms.append(m)
+                sms.sort { $0.date > $1.date }
+            }
+            return
+        }
+        knownSMSIDs.insert(m.id)
+        sms.removeAll { $0.id == m.id }
+        sms.append(m)
+        sms.sort { $0.date > $1.date }
+        if m.dir == "in" {
+            Notifier.shared.notifySMS(m)
+        }
+    }
+
+    var smsThreads: [SMSThread] {
+        let groups = Dictionary(grouping: sms, by: { $0.peer })
+        var out: [SMSThread] = []
+        for (peer, list) in groups {
+            let sorted = list.sorted { $0.date < $1.date }
+            if !sorted.isEmpty {
+                out.append(SMSThread(peer: peer, messages: sorted))
+            }
+        }
+        out.sort { $0.last.date > $1.last.date }
+        return out
+    }
+
+    func sendSMS(to peer: String, text: String) async throws {
+        guard let api else { throw APIError(message: "尚未配对", status: 0) }
+        let m = try await api.sendSMS(to: peer, text: text)
+        if let m { mergeSingleSMS(m) }
+    }
+
+    // MARK: - Events
+
+    private func handleEvent(_ ev: EventPayload) {
+        switch ev.type {
+        case "call.update":
+            guard let c = ev.call else { return }
+            if c.state == "ended" {
+                finishCall(c)
+                calls.removeAll { $0.id == c.id }
+                applyCalls(calls)
+            } else {
+                calls.removeAll { $0.id == c.id }
+                calls.append(c)
+                applyCalls(calls)
+            }
+        case "sms.new":
+            if let m = ev.sms {
+                mergeSingleSMS(m)
+            } else {
+                Task { await refreshSMS() }
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: - Calls
+
+    nonisolated static func rank(_ state: String) -> Int {
+        switch state {
+        case "ringing": return 4
+        case "active": return 3
+        case "dialing", "alerting": return 2
+        case "held": return 1
+        default: return 0
+        }
+    }
+
+    private func applyCalls(_ list: [Call]) {
+        let live = list.filter { Self.rank($0.state) > 0 }
+        var liveByID: [String: Call] = [:]
+        for c in live { liveByID[c.id] = c }
+
+        for c in live {
+            callInfoMap[c.id] = c
+            if c.state == "active" && connectedForCall[c.id] == nil {
+                connectedForCall[c.id] = Date()
+            }
+        }
+
+        // Calls that disappeared from the live set (ended via poll, or vanished).
+        let gone = liveCallIDs.subtracting(Set(liveByID.keys))
+        for id in gone {
+            if let c = callInfoMap[id] {
+                finishCall(c)
+            }
+        }
+        liveCallIDs = Set(liveByID.keys)
+
+        let sorted = live.sorted { a, b in
+            let ra = Self.rank(a.state), rb = Self.rank(b.state)
+            if ra != rb { return ra > rb }
+            return a.startedDate > b.startedDate
+        }
+        let newFocus = sorted.first
+        focusCall = newFocus
+        callScreenPresented = newFocus != nil
+
+        // Ringtone lifecycle
+        if let f = newFocus, f.state == "ringing", f.dir == "in" {
+            if ringingCallID != f.id {
+                ringingCallID = f.id
+                keepAlive.pause()
+                ringer.start()
+            }
+        } else if ringingCallID != nil {
+            ringingCallID = nil
+            ringer.stop()
+            if newFocus == nil || newFocus?.state != "active" {
+                keepAliveResumeIfNeeded()
+            }
+        }
+
+        // Audio lifecycle: only for the focused call once it is active.
+        if let f = newFocus, f.state == "active" {
+            ensureAudio(for: f)
+        } else {
+            stopAudio()
+        }
+    }
+
+    private func finishCall(_ call: Call) {
+        guard !historyRecorded.contains(call.id) else { return }
+        historyRecorded.insert(call.id)
+        let meta = callInfoMap[call.id] ?? call
+        let wasConnected = connectedForCall[call.id] != nil
+
+        let outcome: String
+        if meta.dir == "out" {
+            outcome = "out"
+        } else if declinedIDs.contains(call.id) {
+            outcome = "declined"
+        } else if wasConnected {
+            outcome = "in"
+        } else {
+            outcome = "missed"
+        }
+        let duration = connectedForCall[call.id].map { Int(max(0, Date().timeIntervalSince($0))) } ?? 0
+        let entry = HistoryEntry(id: UUID().uuidString,
+                                 number: meta.number,
+                                 dir: meta.dir,
+                                 outcome: outcome,
+                                 date: DateFmt.parse(meta.startedAt) ?? Date(),
+                                 duration: duration)
+        history.removeAll { $0.id == entry.id }
+        history.insert(entry, at: 0)
+        if history.count > 200 {
+            history.removeLast(history.count - 200)
+        }
+        saveHistory()
+
+        if outcome == "missed" && meta.dir == "in" && !isAppActive {
+            Notifier.shared.notifyMissedCall(number: meta.number)
+        }
+        callInfoMap[call.id] = nil
+        connectedForCall[call.id] = nil
+        declinedIDs.remove(call.id)
+    }
+
+    func connectedDate(for id: String) -> Date? {
+        connectedForCall[id]
+    }
+
+    // MARK: - Audio coordination
+
+    private func ensureAudio(for call: Call) {
+        guard info?.audio ?? true else {
+            stopAudio()
+            return
+        }
+        if audioUnavailableCallID == call.id { return }
+        if audioCallID == call.id && (callAudio.isStreaming || audioTask != nil) { return }
+        if audioCallID != call.id {
+            audioUnavailableCallID = nil
+            audioTask?.cancel()
+            audioTask = nil
+        }
+        audioCallID = call.id
+        audioNotice = nil
+        keepAlive.pause()
+        audioTask?.cancel()
+        audioTask = Task { [weak self] in
+            guard let self, let api = self.api else { return }
+            for attempt in 0..<5 {
+                if Task.isCancelled { return }
+                if self.focusCall?.id != call.id || self.focusCall?.state != "active" { return }
+                if self.callAudio.isStreaming { return }
+                await self.callAudio.start(api: api, callID: call.id)
+                if self.callAudio.isStreaming { return }
+                if self.callAudio.lastHTTPStatus == 403 {
+                    self.audioUnavailableCallID = call.id
+                    return
+                }
+                if attempt < 4 {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                }
+            }
+            if self.audioCallID == call.id && !self.callAudio.isStreaming {
+                self.audioUnavailableCallID = call.id
+                if self.callAudio.errorText == nil {
+                    let status = self.callAudio.lastHTTPStatus
+                    self.audioNotice = status == 501
+                        ? "设备暂时无法建立通话音频（语音通道未就绪）"
+                        : "无法建立通话音频，请检查局域网连接"
+                }
+                self.audioTask = nil
+            }
+        }
+    }
+
+    private func stopAudio() {
+        audioTask?.cancel()
+        audioTask = nil
+        audioNotice = nil
+        guard audioCallID != nil || callAudio.isRunning || callAudio.isStreaming else {
+            keepAliveResumeIfNeeded()
+            return
+        }
+        audioCallID = nil
+        callAudio.stop()
+        keepAliveResumeIfNeeded()
+    }
+
+    private func keepAliveResumeIfNeeded() {
+        guard keepAliveEnabled, paired, focusCall == nil, ringingCallID == nil else { return }
+        keepAlive.resume()
+    }
+
+    func toggleMute() {
+        callAudio.setMuted(!callAudio.isMuted)
+    }
+
+    func toggleSpeaker() {
+        callAudio.setSpeaker(!callAudio.speakerOn)
+    }
+
+    // MARK: - Call actions
+
+    func dial(_ number: String) {
+        let num = number.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !num.isEmpty else { return }
+        guard let api else {
+            lastError = "尚未配对"
+            return
+        }
+        Task {
+            do {
+                let c = try await api.dial(number: num)
+                if let c {
+                    self.calls.removeAll { $0.id == c.id }
+                    self.calls.append(c)
+                    self.applyCalls(self.calls)
+                }
+            } catch {
+                self.lastError = "拨号失败：\(Self.shortError(error))"
+            }
+        }
+    }
+
+    func answer(_ id: String) {
+        if ringingCallID == id {
+            ringingCallID = nil
+            ringer.stop()
+        }
+        if let idx = calls.firstIndex(where: { $0.id == id }) {
+            calls[idx].state = "active"
+            applyCalls(calls)
+        }
+        guard let api else { return }
+        Task {
+            do {
+                try await api.answer(id: id)
+            } catch {
+                self.lastError = "接听失败：\(Self.shortError(error))"
+            }
+        }
+    }
+
+    func decline(_ id: String) {
+        declinedIDs.insert(id)
+        if ringingCallID == id {
+            ringingCallID = nil
+            ringer.stop()
+        }
+        calls.removeAll { $0.id == id }
+        applyCalls(calls)
+        hangup(id)
+    }
+
+    func hangup(_ id: String) {
+        guard let api else { return }
+        Task {
+            do {
+                try await api.hangup(id: id)
+            } catch {
+                self.lastError = "挂断失败：\(Self.shortError(error))"
+            }
+        }
+    }
+
+    // MARK: - Pairing
+
+    func pair(address: String, code: String, name: String) async -> String? {
+        let base = Self.normalizeBase(address)
+        guard let comps = URLComponents(string: base),
+              let scheme = comps.scheme?.lowercased(),
+              let host = comps.host, !host.isEmpty,
+              scheme == "http" || scheme == "https" else {
+            return "服务器地址格式不正确"
+        }
+        let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedCode.count == 6, trimmedCode.allSatisfy({ $0.isNumber }) else {
+            return "请输入 6 位数字配对码"
+        }
+        pairing = true
+        defer { pairing = false }
+
+        var ca: Data?
+        if scheme == "https" {
+            ca = try? await APIClient.fetchLocalCA(base: base)
+        }
+        let client = APIClient(base: base, token: nil, ca: ca)
+        do {
+            let resp = try await client.pair(code: trimmedCode, name: name.isEmpty ? "iPhone" : name)
+            Keychain.setString(base, "base")
+            Keychain.setString(resp.token, "token")
+            if let ca {
+                Keychain.set(ca, for: "ca")
+            } else {
+                Keychain.delete("ca")
+            }
+            api = APIClient(base: base, token: resp.token, ca: ca)
+            baseURLText = base
+            paired = true
+            booted = false
+            connection = .connecting
+            info = nil
+            status = nil
+            sms = []
+            calls = []
+            focusCall = nil
+            callScreenPresented = false
+            liveCallIDs = []
+            callInfoMap = [:]
+            connectedForCall = [:]
+            historyRecorded = []
+            declinedIDs = []
+            knownSMSIDs = []
+            smsInitialized = false
+            audioCallID = nil
+            audioUnavailableCallID = nil
+            keepAlive.enabled = keepAliveEnabled
+            await boot()
+            return nil
+        } catch {
+            return "配对失败：\(Self.shortError(error))"
+        }
+    }
+
+    func unpair() {
+        eventsTask?.cancel()
+        eventsTask = nil
+        pollTask?.cancel()
+        pollTask = nil
+        audioTask?.cancel()
+        audioTask = nil
+        callAudio.stop()
+        ringer.stop()
+        keepAlive.disable()
+        keepAlive.enabled = keepAliveEnabled
+
+        Keychain.delete("token")
+        Keychain.delete("base")
+        Keychain.delete("ca")
+
+        api = nil
+        paired = false
+        booted = false
+        info = nil
+        status = nil
+        sms = []
+        calls = []
+        liveCallIDs = []
+        callInfoMap = [:]
+        connectedForCall = [:]
+        historyRecorded = []
+        declinedIDs = []
+        ringingCallID = nil
+        focusCall = nil
+        callScreenPresented = false
+        audioCallID = nil
+        audioUnavailableCallID = nil
+        audioNotice = nil
+        knownSMSIDs = []
+        smsInitialized = false
+        connection = .connecting
+        history = []
+        saveHistory()
+        baseURLText = "https://192.168.9.1:8443"
+    }
+
+    func setKeepAlive(_ on: Bool) {
+        keepAliveEnabled = on
+        UserDefaults.standard.set(on, forKey: keepAliveKey)
+        keepAlive.enabled = on
+        if on {
+            if focusCall == nil && ringingCallID == nil {
+                keepAlive.start()
+            }
+        } else {
+            keepAlive.disable()
+            keepAlive.enabled = false
+        }
+    }
+
+    private func handleUnauthorized() {
+        lastError = "配对已失效，请重新配对"
+        unpair()
+    }
+
+    // MARK: - Helpers
+
+    nonisolated static func normalizeBase(_ input: String) -> String {
+        var t = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { t = "192.168.9.1" }
+        let lower = t.lowercased()
+        if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") {
+            t = "https://" + t
+        }
+        if let comps = URLComponents(string: t), let host = comps.host, !host.isEmpty {
+            let scheme = (comps.scheme ?? "https").lowercased()
+            var port = comps.port
+            if port == nil && scheme == "https" && isLANHost(host) {
+                port = 8443
+            }
+            var rebuilt = "\(scheme)://\(host)"
+            if let port { rebuilt += ":\(port)" }
+            if !comps.path.isEmpty && comps.path != "/" { rebuilt += comps.path }
+            if let q = comps.query, !q.isEmpty { rebuilt += "?\(q)" }
+            while rebuilt.hasSuffix("/") { rebuilt.removeLast() }
+            return rebuilt
+        }
+        while t.hasSuffix("/") { t.removeLast() }
+        return t
+    }
+
+    nonisolated private static func isLANHost(_ host: String) -> Bool {
+        if host == "localhost" || host.hasSuffix(".local") { return true }
+        if host.contains(":") { return true }
+        let parts = host.split(separator: ".")
+        if parts.count == 4, parts.allSatisfy({ Int(String($0)) != nil }) { return true }
+        return false
+    }
+
+    nonisolated static func shortError(_ error: Error) -> String {
+        if let apiErr = error as? APIError { return apiErr.message }
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            switch ns.code {
+            case NSURLErrorCannotConnectToHost,
+                 NSURLErrorCannotFindHost,
+                 NSURLErrorNetworkConnectionLost,
+                 NSURLErrorNotConnectedToInternet,
+                 NSURLErrorTimedOut,
+                 NSURLErrorDNSLookupFailed:
+                return "无法连接设备"
+            default:
+                break
+            }
+        }
+        return error.localizedDescription
+    }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "SIMGate · 随身 5G 通话短信网关",
+  "short_name": "SIMGate",
+  "description": "开源随身 5G 网关控制台：短信、拨号与语音",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0b0c0f",
+  "theme_color": "#0a84ff",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

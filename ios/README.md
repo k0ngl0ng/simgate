@@ -1,0 +1,87 @@
+# SIMGate for iOS（原生 SwiftUI App）
+
+仿 iPhone 自带「电话 / 信息」的原生 App，局域网直连 `simgated` 设备：
+
+- **电话**：最近通话（本地记录）、iOS 风格拨号键盘、全屏来电/通话界面（接听、拒绝、挂断、静音、免提、计时）
+- **信息**：会话列表、气泡对话、发送短信、新短信/未接来电本地通知
+- **双向语音**：`AVAudioEngine` + `.voiceChat` 模式（回声消除），8 kHz PCM 经 `/api/v1/audio/out` 与 `/api/v1/audio/in` 实时收发
+- **免装描述文件**：App 会通过 `http://<设备>:8080/ca.crt` 下载设备的本地 CA，并在 `URLSession` 中固定（pinning），不需要在 iPhone「设置」里安装信任证书（Safari / PWA 仍需要）
+- **后台保活**：开启 `UIBackgroundModes: audio`，用静音循环让 App 在锁屏后仍保持 SSE 连接，来电时响铃（仅自签/侧载使用，非 App Store 审核方案）
+- **铃声/振动**：代码生成双音铃声（`AVAudioPlayer` + `AudioServicesPlaySystemSound` 振动）
+
+## 工程结构
+
+```
+ios/
+  SIMGate.xcodeproj          可直接用 Xcode 打开（也可 xcodegen 重新生成）
+  SIMGate/
+    SIMGateApp.swift         @main + AppDelegate（通知）
+    Models.swift             API 模型与日期格式化
+    Utilities.swift          Keychain、本地通知
+    APIClient.swift          HTTP API、SSE、本地 CA 下载与证书 pinning
+    AppModel.swift           全局状态：配对、轮询/SSE、来电、历史、音频协调
+    CallAudio.swift          AVAudioEngine 双向 8k PCM 通道
+    Ringer.swift             铃声/振动 + 后台静音保活 + WAV 生成
+    Views/                   PairView、CallScreen、RecentsView、KeypadView、MessagesView、SettingsView
+    Info.plist               麦克风/本地网络权限、ATS、后台音频
+    Assets.xcassets          App 图标（脚本生成）
+  .gitignore
+```
+
+## 在 Mac 上安装（推荐）
+
+1. 安装 Xcode（App Store 免费），打开 `ios/SIMGate.xcodeproj`。
+2. Xcode → Settings → Accounts 登录你的 Apple ID（免费个人账号即可）。
+3. 选中 **SIMGate** target → Signing & Capabilities：
+   - Team 选你的 Personal Team；
+   - 把 Bundle Identifier 改成一个唯一的（例如 `com.yourname.simgate`）。
+4. iPhone 用数据线连 Mac，信任电脑；iPhone 上首次安装后需在 **设置 → 通用 → VPN与设备管理 → 开发者 App** 里信任你的证书；iOS 16+ 还要在 **设置 → 隐私与安全性 → 开发者模式** 打开并重启。
+5. Xcode 选择你的 iPhone，点 Run（▶）。
+   - 免费 Apple ID 的签名 **7 天过期**，过期后重新 Run 一次即可；付费开发者账号（$99/年）为 1 年。
+   - 美版有锁机只锁运营商，不影响 WiFi、蓝牙和侧载 App；不需要插 SIM 卡。
+
+## 没有 Mac（Windows 侧载）
+
+仓库自带 GitHub Actions 工作流 `.github/workflows/ios.yml`，自动构建**未签名 IPA**：
+
+1. 把项目推到 GitHub（公开或私有均可），打开仓库 **Actions → Build iOS unsigned IPA → Run workflow**。
+2. 等构建完成，下载 artifact `SIMGate-unsigned-ipa`（里面是 `SIMGate-unsigned.ipa`）。
+3. Windows 上安装 [Sideloadly](https://sideloadly.io/)（另需安装 Apple Devices 或 iTunes 驱动），连接 iPhone：
+   - 把 IPA 拖进 Sideloadly；
+   - Apple Account 填你的 Apple ID（免费账号即可）；
+   - 可自定义 Bundle ID，点 Start 安装；
+   - 首次运行前在 iPhone **设置 → 通用 → VPN与设备管理** 信任开发者，并打开开发者模式。
+4. 也可以用 AltStore / Ivy 等侧载工具，原理相同（用你的 Apple ID 对未签名 IPA 重签）。
+
+> 免费账号签名 7 天到期，到期后用 Sideloadly 重新安装一次（App 内已保存的配对令牌不会丢，但建议保留配对码或重新生成）。
+
+## 首次配对
+
+1. 手机连接设备热点 `Changxing60-OpenWrt`（密码 `12345678`）。
+2. 在设备上生成配对码（或手机浏览器开 `http://192.168.9.1:7681` 终端执行）：
+
+   ```sh
+   /usr/bin/simgated pair -ttl 3600
+   ```
+
+3. 打开 App，服务器地址默认 `https://192.168.9.1:8443`，输入 6 位配对码与设备名称，点「配对并连接」。
+   - 首次联网时 iOS 会弹出「允许 SIMGate 查找并连接到本地网络上的设备」，请点 **允许**；
+   - App 会自动从 `http://192.168.9.1:8080/ca.crt` 取设备本地 CA 并固定到 HTTPS 连接；
+   - 若设备端 CA 被重置（`/etc/simgate/tls` 被清空），解除配对后重新配对即可；
+   - HTTPS 不通时可临时把地址改成 `http://192.168.9.1:8080`（原生 App 不需要 HTTPS 也能用麦克风，但明文仅适合可信局域网）。
+
+## 使用说明
+
+- **拨号**：底部「拨号键盘」→ 输入号码 → 绿色呼叫键；通话页显示状态与计时。
+- **来电**：保持 App 在后台（「后台保持连接」开启）即可响铃 + 振动并弹出全屏来电页；点绿色接听或红色拒绝。
+- **双向语音**：接通（`active`）后自动建立音频，设备端等待 voice 场景就绪最多 3 秒，失败会自动重试；通话页会提示「正在建立通话音频…」。通话中设备本机听筒/喇叭静音，声音只走手机。
+- **短信**：「信息」页查看会话、发新短信；新短信到达会弹本地通知。
+- **设置**：设备信息、连接状态、后台保活开关、通话音频诊断（权限/引擎/传输/HTTP 状态）、解除配对。
+
+### 已知限制
+
+- 没有 Push 服务器，**彻底上滑杀掉 App 后**无法响铃；保持后台运行（静音保活 + 后台音频权限）时锁屏可响。
+- 本地通知不是 CallKit 来电，锁屏时是通知横幅 + 铃声，而不是系统电话来电界面（要系统级来电需 VoIP Push + Apple 开发者账号 + 推送服务）。
+- 本地 `最近通话` 历史只记录这台手机上的拨打/来电，不同步多设备；设备端 API 没有历史接口。
+- 通话音频是 8 kHz 单声道（与设备端 e5 语音通路一致），不是高清语音。
+- 免费签名 7 天到期需重新侧载。

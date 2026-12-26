@@ -1,0 +1,488 @@
+package modem
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// Call audio on the Changxing-60 / E5 platform.
+//
+// The vendor e5-voice-native daemon (kept running by the firmware) opens the
+// hostless FE_ST_VOICE PCM (hw:0,5) and applies the DSP voice scene as soon as
+// a call goes active; the modem then routes voice between VBC and the codec
+// internally. That hostless FE carries no AP DMA, so it cannot be read or
+// written. The two front-ends that do expose the call to the application
+// processor stay closed until their mixer switches are turned on:
+//
+//	hw:0,9  (FE_ST_VOICE_C, capture)   modem downlink -> AP    S_VOICE_CAP_C SWITCH
+//	hw:0,18 (FE_ST_VOICE_PCM_P, play)  AP uplink -> modem      S_VOICE_PCM_P SWITCH
+//
+// Both are 8 kHz mono S16_LE with period 640 / buffer 1280 frames (the values
+// the stock DSP scene uses). Taps opened before the call is answered are left
+// without data when the DSP re-applies its NB -> WB profile at answer, so we
+// open them only once status.json reports the scene active and recycle them
+// (switches off, taps closed, switches on, taps reopened) if a tap goes quiet
+// or its child exits.
+//
+// While the remote bridge is up the device's own earpiece/speaker is muted so
+// the room does not hear the far end twice; the original mixer values are
+// restored when the session closes.
+
+const (
+	e5Card          = "0"
+	e5DownDev       = "hw:0,9"  // FE_ST_VOICE_C capture
+	e5UpDev         = "hw:0,18" // FE_ST_VOICE_PCM_P playback
+	e5ToneRate      = 8000
+	e5PeriodFrames  = 640
+	e5BufferFrames  = 1280
+	e5VoiceStatusP  = "/run/e5-voice-audio/status.json"
+	e5AplayPath     = "/usr/bin/aplay"
+	e5ArecordPath   = "/usr/bin/arecord"
+	e5AmixerPath    = "/usr/bin/amixer"
+	e5SwitchCapC    = "S_VOICE_CAP_C SWITCH"
+	e5SwitchPCMPlay = "S_VOICE_PCM_P SWITCH"
+	e5MuteADCGain   = "VBC ADC2 DG Set"
+	e5MuteSpeaker   = "Speaker Mute"
+	e5MuteEarpiece  = "Earpiece Mute"
+)
+
+var (
+	e5PCMArgs = []string{
+		"-f", "S16_LE", "-r", "8000", "-c", "1", "-t", "raw", "-q",
+		fmt.Sprintf("--period-size=%d", e5PeriodFrames),
+		fmt.Sprintf("--buffer-size=%d", e5BufferFrames),
+	}
+	e5SavedControls = []string{
+		e5SwitchCapC, e5SwitchPCMPlay,
+		e5MuteADCGain, e5MuteSpeaker, e5MuteEarpiece,
+	}
+)
+
+type e5VoiceState struct {
+	Active bool    `json:"active"`
+	Error  *string `json:"error"`
+}
+
+func readE5VoiceState() (e5VoiceState, error) {
+	var st e5VoiceState
+	b, err := os.ReadFile(e5VoiceStatusP)
+	if err != nil {
+		return st, err
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		return st, err
+	}
+	return st, nil
+}
+
+func lookPath(candidates ...string) string {
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	return ""
+}
+
+func amixerRun(args ...string) (string, error) {
+	bin := lookPath(e5AmixerPath, "amixer")
+	if bin == "" {
+		return "", errors.New("amixer not found")
+	}
+	cmd := exec.Command(bin, append([]string{"-c", e5Card}, args...)...)
+	out, err := cmd.CombinedOutput()
+	s := strings.TrimSpace(string(out))
+	if err != nil {
+		return s, fmt.Errorf("amixer %s: %v (%s)", strings.Join(args, " "), err, s)
+	}
+	return s, nil
+}
+
+// amixerGet reads one control through its printed "values=" line (booleans as
+// on/off, integers as "L,R"). Only controls of those two kinds are used here.
+func amixerGet(name string) (string, error) {
+	out, err := amixerRun("cget", "name="+name)
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, ": values=") {
+			v := strings.TrimSpace(strings.TrimPrefix(line, ": values="))
+			if v != "" {
+				return v, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("amixer cget %s: no value in %q", name, out)
+}
+
+func amixerSet(name, value string) error {
+	_, err := amixerRun("cset", "name="+name, value)
+	return err
+}
+
+// tapProc is one arecord/aplay child bound to a voice PCM front-end.
+type tapProc struct {
+	cmd    *exec.Cmd
+	in     io.WriteCloser // aplay only
+	out    io.ReadCloser  // arecord only
+	exited chan struct{}
+}
+
+func (t *tapProc) stop() {
+	if t == nil {
+		return
+	}
+	if t.cmd != nil && t.cmd.Process != nil {
+		select {
+		case <-t.exited:
+		default:
+			// SIGTERM lets the FE release its substream cleanly; SIGKILL can
+			// leave the driver's substream flagged busy for a moment.
+			_ = t.cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case <-t.exited:
+			case <-time.After(600 * time.Millisecond):
+				_ = t.cmd.Process.Kill()
+				<-t.exited
+			}
+		}
+	}
+	if t.in != nil {
+		_ = t.in.Close()
+	}
+	if t.out != nil {
+		_ = t.out.Close()
+	}
+}
+
+func startArecord() (*tapProc, error) {
+	bin := lookPath(e5ArecordPath, "arecord")
+	if bin == "" {
+		return nil, errors.New("arecord not found")
+	}
+	cmd := exec.Command(bin, append([]string{"-D", e5DownDev}, append(e5PCMArgs, "-")...)...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("arecord pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("arecord start: %w", err)
+	}
+	t := &tapProc{cmd: cmd, out: stdout, exited: make(chan struct{})}
+	go func() { _ = cmd.Wait(); close(t.exited) }()
+	return t, nil
+}
+
+func startAplay() (*tapProc, error) {
+	bin := lookPath(e5AplayPath, "aplay")
+	if bin == "" {
+		return nil, errors.New("aplay not found")
+	}
+	cmd := exec.Command(bin, append([]string{"-D", e5UpDev}, append(e5PCMArgs, "-")...)...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("aplay pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("aplay start: %w", err)
+	}
+	t := &tapProc{cmd: cmd, in: stdin, exited: make(chan struct{})}
+	go func() { _ = cmd.Wait(); close(t.exited) }()
+	return t, nil
+}
+
+// e5Audio is an AudioSession: Read yields downlink PCM from the modem, Write
+// injects uplink PCM to the modem.
+type e5Audio struct {
+	voiceMu sync.Mutex
+	mu      sync.Mutex
+	down    *tapProc
+	up      *tapProc
+	saved   map[string]string
+	closed  chan struct{}
+	once    sync.Once
+	buf     []byte
+	scratch []byte
+	lastRec time.Time
+	stalls  int
+}
+
+func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error) {
+	// Wait briefly for the vendor voice scene: the call may have just turned
+	// active and e5-voice-native applies the DSP profile at that moment.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if st, err := readE5VoiceState(); err == nil && st.Active {
+			break
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("%w: 通话尚未接通（语音场景未激活）", ErrNoAudio)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	a := &e5Audio{saved: map[string]string{}, closed: make(chan struct{}), scratch: make([]byte, 4096)}
+	if err := a.start(); err != nil {
+		a.Close()
+		return nil, err
+	}
+	return a, nil
+}
+
+// start saves the original mixer values, enables the two voice PCM switches,
+// mutes the local transducers and launches both taps.
+func (a *e5Audio) start() error {
+	a.voiceMu.Lock()
+	defer a.voiceMu.Unlock()
+	for _, name := range e5SavedControls {
+		if v, err := amixerGet(name); err == nil {
+			a.saved[name] = v
+		}
+	}
+	// Enabling uplink injection changes the modem's uplink source; enabling
+	// capture exposes the downlink. Both are restored on Close.
+	if err := amixerSet(e5SwitchCapC, "on"); err != nil {
+		a.restoreLocked()
+		return fmt.Errorf("%w: %v", ErrNoAudio, err)
+	}
+	if err := amixerSet(e5SwitchPCMPlay, "on"); err != nil {
+		a.restoreLocked()
+		return fmt.Errorf("%w: %v", ErrNoAudio, err)
+	}
+	// Mute the device's own output: the far end is heard on the phone.
+	_ = amixerSet(e5MuteSpeaker, "on")
+	_ = amixerSet(e5MuteEarpiece, "on")
+	_ = amixerSet(e5MuteADCGain, "0,0")
+	return a.spawnLocked()
+}
+
+func (a *e5Audio) spawnLocked() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.down == nil {
+		d, err := startArecord()
+		if err != nil {
+			return err
+		}
+		a.down = d
+	}
+	if a.up == nil {
+		u, err := startAplay()
+		if err != nil {
+			return err
+		}
+		a.up = u
+	}
+	return nil
+}
+
+func (a *e5Audio) restoreLocked() {
+	// Order: restore local output gains/mutes, then close the PCM switches.
+	for _, name := range []string{e5MuteADCGain, e5MuteSpeaker, e5MuteEarpiece} {
+		if v, ok := a.saved[name]; ok {
+			_ = amixerSet(name, v)
+		}
+	}
+	for _, name := range []string{e5SwitchPCMPlay, e5SwitchCapC} {
+		v := "off"
+		if s, ok := a.saved[name]; ok && s != "" {
+			v = s
+		}
+		_ = amixerSet(name, v)
+	}
+}
+
+func (a *e5Audio) isClosed() bool {
+	select {
+	case <-a.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+// recycle closes both taps, toggles the switches off/on (a fresh voice scene
+// start is what clears a wedged tap after the DSP re-applies its profile at
+// answer) and reopens them.
+func (a *e5Audio) recycle(reason string) {
+	if a.isClosed() {
+		return
+	}
+	a.voiceMu.Lock()
+	defer a.voiceMu.Unlock()
+	if a.isClosed() {
+		return
+	}
+	a.mu.Lock()
+	now := time.Now()
+	if now.Sub(a.lastRec) < 400*time.Millisecond {
+		a.mu.Unlock()
+		time.Sleep(200 * time.Millisecond)
+		return
+	}
+	a.lastRec = now
+	a.stalls++
+	down, up := a.down, a.up
+	a.down, a.up = nil, nil
+	a.mu.Unlock()
+	if down != nil {
+		down.stop()
+	}
+	if up != nil {
+		up.stop()
+	}
+	_ = amixerSet(e5SwitchCapC, "off")
+	_ = amixerSet(e5SwitchPCMPlay, "off")
+	time.Sleep(300 * time.Millisecond)
+	if a.isClosed() {
+		return
+	}
+	_ = amixerSet(e5SwitchCapC, "on")
+	_ = amixerSet(e5SwitchPCMPlay, "on")
+	_ = amixerSet(e5MuteSpeaker, "on")
+	_ = amixerSet(e5MuteEarpiece, "on")
+	_ = amixerSet(e5MuteADCGain, "0,0")
+	_ = a.spawnLocked()
+}
+
+// Read returns downlink PCM. Silent data still flows while the call is up; a
+// read that produces nothing for e5TapStall means the tap wedged and is
+// recycled rather than surfaced as an error.
+func (a *e5Audio) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	const stall = 1500 * time.Millisecond
+	for {
+		if len(a.buf) > 0 {
+			n := copy(p, a.buf)
+			a.buf = a.buf[n:]
+			return n, nil
+		}
+		if a.isClosed() {
+			return 0, io.EOF
+		}
+		a.mu.Lock()
+		down := a.down
+		a.mu.Unlock()
+		if down == nil {
+			a.mu.Lock()
+			if a.down == nil && !a.isClosed() {
+				if d, err := startArecord(); err == nil {
+					a.down = d
+				}
+			}
+			down = a.down
+			a.mu.Unlock()
+			if down == nil {
+				select {
+				case <-a.closed:
+					return 0, io.EOF
+				case <-time.After(100 * time.Millisecond):
+					continue
+				}
+			}
+		}
+		if f, ok := down.out.(interface{ SetReadDeadline(time.Time) error }); ok {
+			_ = f.SetReadDeadline(time.Now().Add(stall))
+		}
+		n, err := down.out.Read(a.scratch)
+		if n > 0 {
+			a.buf = append(a.buf[:0], a.scratch[:n]...)
+			continue
+		}
+		if a.isClosed() {
+			return 0, io.EOF
+		}
+		if err != nil {
+			if os.IsTimeout(err) {
+				a.recycle("downlink silent")
+			} else {
+				a.recycle(fmt.Sprintf("downlink: %v", err))
+			}
+			select {
+			case <-a.closed:
+				return 0, io.EOF
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
+}
+
+// Write sends uplink PCM to the modem. A playback tap that stops accepting
+// data (deadline or broken pipe) is recycled and the write retried.
+func (a *e5Audio) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	total := 0
+	for total < len(p) {
+		if a.isClosed() {
+			return total, io.ErrClosedPipe
+		}
+		a.mu.Lock()
+		up := a.up
+		if up == nil && !a.isClosed() {
+			if u, err := startAplay(); err == nil {
+				a.up = u
+				up = u
+			}
+		}
+		a.mu.Unlock()
+		if up == nil {
+			select {
+			case <-a.closed:
+				return total, io.ErrClosedPipe
+			case <-time.After(100 * time.Millisecond):
+				continue
+			}
+		}
+		if f, ok := up.in.(interface{ SetWriteDeadline(time.Time) error }); ok {
+			_ = f.SetWriteDeadline(time.Now().Add(1200 * time.Millisecond))
+		}
+		n, err := up.in.Write(p[total:])
+		total += n
+		if err == nil {
+			continue
+		}
+		if a.isClosed() {
+			return total, io.ErrClosedPipe
+		}
+		a.recycle(fmt.Sprintf("uplink: %v", err))
+	}
+	return total, nil
+}
+
+func (a *e5Audio) Close() error {
+	a.once.Do(func() {
+		close(a.closed)
+		a.voiceMu.Lock()
+		defer a.voiceMu.Unlock()
+		a.mu.Lock()
+		down, up := a.down, a.up
+		a.down, a.up = nil, nil
+		a.mu.Unlock()
+		if down != nil {
+			down.stop()
+		}
+		if up != nil {
+			up.stop()
+		}
+		a.restoreLocked()
+	})
+	return nil
+}

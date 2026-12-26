@@ -1,0 +1,8 @@
+bin/
+_smoke/
+_dev/
+_probe/
+simgate-state/
+*.exe
+*.zip
+.DS_Store

@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0a84ff">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="SIMGate">
+<title>SIMGate · 随身 5G 通话短信网关</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app" class="app">
+
+  <!-- 未配对：配对页 -->
+  <section id="pair-screen" class="pair-screen hidden">
+    <div class="pair-card">
+      <div class="logo">
+        <svg viewBox="0 0 48 48" width="44" height="44" aria-hidden="true">
+          <rect x="3" y="3" width="42" height="42" rx="12" fill="url(#g)"/>
+          <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#2563eb"/>
+          </linearGradient></defs>
+          <path d="M15 29v-6M21 29V15M27 29V19M33 29V11" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+        </svg>
+        <div><h1>SIMGate</h1><p class="sub">随身 5G 通话短信网关</p></div>
+      </div>
+      <p class="hint" id="pair-hint">在设备上运行 <code>simgated pair</code> 获取 6 位配对码（120 秒内有效）。</p>
+      <label class="field"><span>设备名称</span>
+        <input id="pair-name" type="text" placeholder="我的 iPhone" autocomplete="off" value="iPhone"></label>
+      <label class="field"><span>配对码</span>
+        <input id="pair-code" class="code-input" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="······" autocomplete="one-time-code"></label>
+      <button id="pair-btn" class="btn primary block">配对</button>
+      <p id="pair-err" class="err"></p>
+      <p class="tiny">开源项目 · 仅限你信任的局域网使用 · 不要把本页面暴露到公网</p>
+    </div>
+  </section>
+
+  <!-- 主界面 -->
+  <div id="main" class="hidden">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot" id="modem-dot"></span>
+        <strong>SIMGate</strong>
+        <span class="dev-name" id="dev-name">—</span>
+      </div>
+      <button class="icon-btn" id="refresh-btn" title="刷新" aria-label="刷新">
+        <svg viewBox="0 0 24 24" width="20" height="20"><path d="M20 11a8 8 0 10-2.34 5.66M20 4v7h-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </header>
+
+    <main class="content">
+      <!-- 状态 -->
+      <section id="view-status" class="view">
+        <div class="card hero">
+          <div class="hero-row">
+            <div>
+              <div class="label">运营商</div>
+              <div class="big" id="st-operator">—</div>
+            </div>
+            <div class="signal" id="st-signal" aria-label="信号">
+              <i></i><i></i><i></i><i></i><i></i>
+            </div>
+          </div>
+          <div class="hero-meta">
+            <span class="badge" id="st-reg">未注册</span>
+            <span class="badge ghost" id="st-backend">—</span>
+            <span class="badge ghost" id="st-relay">中继：—</span>
+          </div>
+        </div>
+
+        <div id="active-call-banner" class="call-banner hidden">
+          <div>
+            <span class="pulse"></span>
+            <span id="banner-text">通话中…</span>
+          </div>
+          <button class="btn danger sm" id="banner-hangup">挂断</button>
+        </div>
+
+        <div class="card">
+          <h3>基带信息</h3>
+          <dl class="kv">
+            <dt>号码</dt><dd id="st-number">—</dd>
+            <dt>型号</dt><dd id="st-model">—</dd>
+            <dt>IMEI</dt><dd id="st-imei">—</dd>
+            <dt>设备 ID</dt><dd id="st-device-id">—</dd>
+            <dt>运行时间</dt><dd id="st-uptime">—</dd>
+          </dl>
+          <p id="st-error" class="err"></p>
+        </div>
+      </section>
+
+      <!-- 短信 -->
+      <section id="view-sms" class="view hidden">
+        <div id="sms-list" class="sms-list">
+          <div class="empty">暂无短信</div>
+        </div>
+        <form id="sms-form" class="composer">
+          <input id="sms-to" type="tel" placeholder="收件人号码" autocomplete="off">
+          <div class="composer-row">
+            <input id="sms-text" type="text" placeholder="输入短信内容…" autocomplete="off">
+            <button class="btn primary" type="submit" id="sms-send">发送</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- 电话 -->
+      <section id="view-call" class="view hidden">
+        <div id="call-card" class="card call-card hidden">
+          <div class="call-state" id="call-state">拨号中…</div>
+          <div class="call-number" id="call-number">—</div>
+          <div class="call-actions">
+            <button class="btn round success hidden" id="btn-answer">接听</button>
+            <button class="btn round danger" id="btn-hangup">挂断</button>
+            <button class="btn round ghost hidden" id="btn-audio" title="实验性语音通道">音频</button>
+          </div>
+          <p class="tiny" id="audio-state"></p>
+          <p class="tiny hidden" id="audio-hint"></p>
+        </div>
+
+        <div class="card dialer">
+          <div class="dial-display" id="dial-display">输入号码</div>
+          <div class="keypad">
+            <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
+            <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button>
+            <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button>
+            <button data-k="*">*</button><button data-k="0">0</button><button data-k="#">#</button>
+          </div>
+          <div class="dial-actions">
+            <button class="btn ghost sm" id="dial-del">删除</button>
+            <button class="btn success round lg" id="dial-call" aria-label="拨打">
+              <svg viewBox="0 0 24 24" width="24" height="24"><path d="M5 4h4l2 5-2.5 1.5a12 12 0 005 5L15 13l5 2v4a2 2 0 01-2 2A16 16 0 013 6a2 2 0 012-2z" fill="currentColor"/></svg>
+            </button>
+            <button class="btn ghost sm" id="dial-clear">清空</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 设备 -->
+      <section id="view-device" class="view hidden">
+        <div class="card">
+          <h3>已配对客户端</h3>
+          <ul id="client-list" class="client-list"></ul>
+          <p class="tiny">移除后需要重新配对。配对码：在设备终端执行 <code>simgated pair</code>。</p>
+        </div>
+        <div class="card">
+          <h3>关于</h3>
+          <dl class="kv">
+            <dt>版本</dt><dd id="dev-version">—</dd>
+            <dt>后端</dt><dd id="dev-backend">—</dd>
+            <dt>中继</dt><dd id="dev-relay">—</dd>
+            <dt>设备 ID</dt><dd id="dev-id">—</dd>
+          </dl>
+          <p class="tiny">SIMGate 采用 MIT 许可开源。语音通道为实验性功能；请仅在可信局域网内使用。</p>
+        </div>
+        <button class="btn ghost block danger-text" id="logout-btn">清除本机配对</button>
+      </section>
+    </main>
+
+    <nav class="tabbar">
+      <button class="tab active" data-view="status">
+        <svg viewBox="0 0 24 24"><path d="M4 13h4v7H4zM10 8h4v12h-4zM16 4h4v16h-4z" fill="currentColor"/></svg><span>状态</span>
+      </button>
+      <button class="tab" data-view="sms">
+        <svg viewBox="0 0 24 24"><path d="M4 5h16a1 1 0 011 1v10a1 1 0 01-1 1H9l-5 4V6a1 1 0 011-1z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg><span>短信</span>
+      </button>
+      <button class="tab" data-view="call">
+        <svg viewBox="0 0 24 24"><path d="M5 4h4l2 5-2.5 1.5a12 12 0 005 5L15 13l5 2v4a2 2 0 01-2 2A16 16 0 013 6a2 2 0 012-2z" fill="currentColor"/></svg><span>电话</span>
+      </button>
+      <button class="tab" data-view="device">
+        <svg viewBox="0 0 24 24"><path d="M12 12a4 4 0 100-8 4 4 0 000 8zM4 20a8 8 0 0116 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>设备</span>
+      </button>
+    </nav>
+  </div>
+</div>
+<div id="toast" class="toast hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>

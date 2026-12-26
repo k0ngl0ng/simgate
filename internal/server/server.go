@@ -1,0 +1,856 @@
+// Package server is the device-side HTTP API for SIMGate.
+//
+// It exposes the modem to LAN clients (the web PWA and native apps) and is
+// the same handler chain that the relay forwards to when the device is
+// reached remotely (see internal/relay).
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"simgate/internal/modem"
+	"simgate/internal/webui"
+)
+
+// Config configures the device API server.
+type Config struct {
+	Listen     string
+	StateDir   string
+	PairFile   string
+	DeviceName string
+	DeviceID   string
+	Version    string
+	PairTTL    time.Duration
+	// TLSAddr optionally enables an HTTPS listener (e.g. ":8443") with a
+	// locally generated CA/certificate for browser microphone access.
+	TLSAddr string
+}
+
+// Client is a paired app (phone / browser).
+type Client struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	TokenHash string    `json:"token_hash"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type stateFile struct {
+	DeviceID string   `json:"device_id"`
+	Clients  []Client `json:"clients"`
+}
+
+// PairCode is the on-disk pairing window written by `simgated pair`.
+type PairCode struct {
+	Code    string `json:"code"`
+	Expires int64  `json:"expires"`
+}
+
+type relaStatus struct {
+	State string
+	Error string
+}
+
+// Server is the device HTTP API.
+type Server struct {
+	cfg     Config
+	modem   modem.Modem
+	mux     *http.ServeMux
+	httpSv  *http.Server
+	httpsSv *http.Server
+	tls     *tlsBundle
+
+	mu      sync.Mutex
+	clients []Client
+
+	subMu  sync.Mutex
+	subs   map[int]chan modem.Event
+	subSeq int
+
+	audioMu sync.Mutex
+	audio   map[string]modem.AudioSession
+
+	relayMu sync.Mutex
+	relay   string
+
+	startedAt time.Time
+}
+
+// New creates the server, loading persisted state (device ID + paired clients).
+func New(cfg Config, m modem.Modem) (*Server, error) {
+	if cfg.Listen == "" {
+		cfg.Listen = ":8080"
+	}
+	if cfg.PairTTL <= 0 {
+		cfg.PairTTL = 120 * time.Second
+	}
+	if cfg.StateDir == "" {
+		cfg.StateDir = "."
+	}
+	if cfg.PairFile == "" {
+		cfg.PairFile = filepath.Join(os.TempDir(), "simgate-pair.json")
+	}
+	s := &Server{
+		cfg:       cfg,
+		modem:     m,
+		mux:       http.NewServeMux(),
+		subs:      map[int]chan modem.Event{},
+		audio:     map[string]modem.AudioSession{},
+		startedAt: time.Now(),
+	}
+	if err := s.loadState(); err != nil {
+		return nil, err
+	}
+	s.routes()
+	s.httpSv = &http.Server{Addr: cfg.Listen, Handler: s.mux}
+	if cfg.TLSAddr != "" {
+		b, err := ensureTLS(filepath.Join(cfg.StateDir, "tls"))
+		if err != nil {
+			return nil, fmt.Errorf("tls: %w", err)
+		}
+		s.tls = b
+		s.httpsSv = &http.Server{
+			Addr:              cfg.TLSAddr,
+			Handler:           s.mux,
+			TLSConfig:         &tls.Config{Certificates: []tls.Certificate{b.cert}, MinVersion: tls.VersionTLS12},
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+	}
+	return s, nil
+}
+
+// ---------------------------------------------------------------- state
+
+func (s *Server) statePath() string { return filepath.Join(s.cfg.StateDir, "state.json") }
+
+func (s *Server) loadState() error {
+	if err := os.MkdirAll(s.cfg.StateDir, 0o700); err != nil {
+		return err
+	}
+	b, err := os.ReadFile(s.statePath())
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err == nil {
+		var st stateFile
+		if json.Unmarshal(b, &st) == nil {
+			s.clients = st.Clients
+			if s.cfg.DeviceID == "" {
+				s.cfg.DeviceID = st.DeviceID
+			}
+		}
+	}
+	if s.cfg.DeviceID == "" {
+		s.cfg.DeviceID = randHex(4)
+	}
+	if s.cfg.DeviceName == "" {
+		s.cfg.DeviceName = "SIMGate " + s.cfg.DeviceID
+	}
+	return s.saveState()
+}
+
+func (s *Server) saveState() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := stateFile{DeviceID: s.cfg.DeviceID, Clients: s.clients}
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := s.statePath() + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.statePath())
+}
+
+// DeviceID returns the persistent device id.
+func (s *Server) DeviceID() string { return s.cfg.DeviceID }
+
+// DeviceName returns the display name.
+func (s *Server) DeviceName() string { return s.cfg.DeviceName }
+
+// HasClients reports whether any app has been paired.
+func (s *Server) HasClients() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.clients) > 0
+}
+
+// WritePairFile writes a fresh 6-digit pairing code valid for ttl to path.
+// It is used both by the running daemon and by `simgated pair`.
+func WritePairFile(path string, ttl time.Duration) (PairCode, error) {
+	if ttl <= 0 {
+		ttl = 120 * time.Second
+	}
+	pc := PairCode{Code: fmt.Sprintf("%06d", randInt(1000000)), Expires: time.Now().Add(ttl).Unix()}
+	b, _ := json.Marshal(pc)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return pc, err
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		return pc, err
+	}
+	return pc, nil
+}
+
+// OpenPairWindow generates a 6-digit code valid for ttl and writes PairFile.
+func (s *Server) OpenPairWindow(ttl time.Duration) (PairCode, error) {
+	if ttl <= 0 {
+		ttl = s.cfg.PairTTL
+	}
+	return WritePairFile(s.cfg.PairFile, ttl)
+}
+
+func readPairCode(path string) (PairCode, error) {
+	var pc PairCode
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return pc, err
+	}
+	err = json.Unmarshal(b, &pc)
+	return pc, err
+}
+
+// SetRelay records the relay link state for display purposes.
+func (s *Server) SetRelay(state, errMsg string) {
+	s.relayMu.Lock()
+	defer s.relayMu.Unlock()
+	if errMsg != "" {
+		s.relay = state + ": " + errMsg
+	} else {
+		s.relay = state
+	}
+}
+
+func (s *Server) relayState() string {
+	s.relayMu.Lock()
+	defer s.relayMu.Unlock()
+	return s.relay
+}
+
+// ---------------------------------------------------------------- routing
+
+func (s *Server) routes() {
+	s.mux.Handle("GET /", webui.Handler())
+
+	s.mux.HandleFunc("GET /ca.crt", s.handleCACert)
+	s.mux.HandleFunc("GET /setup", s.handleSetup)
+	s.mux.HandleFunc("GET /api/v1/info", s.handleInfo)
+	s.mux.HandleFunc("POST /api/v1/pair", s.handlePair)
+
+	s.mux.HandleFunc("GET /api/v1/status", s.auth(s.handleStatus))
+	s.mux.HandleFunc("GET /api/v1/sms", s.auth(s.handleSMSList))
+	s.mux.HandleFunc("POST /api/v1/sms", s.auth(s.handleSMSSend))
+	s.mux.HandleFunc("GET /api/v1/calls", s.auth(s.handleCalls))
+	s.mux.HandleFunc("POST /api/v1/call/dial", s.auth(s.handleDial))
+	s.mux.HandleFunc("POST /api/v1/call/answer", s.auth(s.handleAnswer))
+	s.mux.HandleFunc("POST /api/v1/call/hangup", s.auth(s.handleHangup))
+	s.mux.HandleFunc("GET /api/v1/events", s.auth(s.handleEvents))
+	s.mux.HandleFunc("GET /api/v1/audio/out", s.auth(s.handleAudioOut))
+	s.mux.HandleFunc("POST /api/v1/audio/in", s.auth(s.handleAudioIn))
+	s.mux.HandleFunc("GET /api/v1/clients", s.auth(s.handleClients))
+	s.mux.HandleFunc("DELETE /api/v1/clients/{id}", s.auth(s.handleClientDelete))
+}
+
+// Handler returns the HTTP handler (embedding, tests).
+func (s *Server) Handler() http.Handler { return s.mux }
+
+// Start runs the event fan-out and the HTTP (and optional HTTPS) server (blocking).
+func (s *Server) Start() error {
+	go s.fanout()
+	log.Printf("simgate: device %s (%s) listening on %s", s.cfg.DeviceID, s.cfg.DeviceName, s.cfg.Listen)
+	if s.httpsSv != nil {
+		log.Printf("simgate: HTTPS (voice mic on iPhone) listening on %s", s.httpsSv.Addr)
+		go func() {
+			if err := s.httpsSv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("simgate: HTTPS 退出: %v", err)
+			}
+		}()
+	}
+	err := s.httpSv.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+// Shutdown stops the HTTP servers and closes audio sessions.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.audioMu.Lock()
+	for id, a := range s.audio {
+		_ = a.Close()
+		delete(s.audio, id)
+	}
+	s.audioMu.Unlock()
+	err := s.httpSv.Shutdown(ctx)
+	if s.httpsSv != nil {
+		if e2 := s.httpsSv.Shutdown(ctx); err == nil {
+			err = e2
+		}
+	}
+	return err
+}
+
+// ---------------------------------------------------------------- local CA / setup
+
+func (s *Server) handleCACert(w http.ResponseWriter, r *http.Request) {
+	if s.tls == nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-x509-ca-cert")
+	w.Header().Set("Content-Disposition", `attachment; filename="simgate-ca.crt"`)
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(s.tls.caPEM)
+}
+
+func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
+	if s.tls == nil {
+		http.NotFound(w, r)
+		return
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	_, port, _ := net.SplitHostPort(s.cfg.TLSAddr)
+	if port == "" {
+		port = "8443"
+	}
+	httpsURL := "https://" + net.JoinHostPort(host, port) + "/"
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	fmt.Fprintf(w, setupPage, httpsURL, httpsURL, host)
+}
+
+const setupPage = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>SIMGate · 开启手机通话音频</title>
+<style>
+:root{color-scheme:light dark}body{font:16px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;margin:0;padding:24px 18px;max-width:640px;margin:auto;background:#f5f5f7;color:#111}
+@media(prefers-color-scheme:dark){body{background:#000;color:#eee}.card{background:#1c1c1e!important}}
+h1{font-size:22px;margin:8px 0 6px}h2{font-size:17px;margin:22px 0 6px}
+.card{background:#fff;border-radius:14px;padding:16px 18px;margin:14px 0;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+a.btn{display:inline-block;margin:8px 8px 0 0;padding:10px 16px;border-radius:10px;background:#0a84ff;color:#fff;text-decoration:none;font-weight:600}
+a.btn.ghost{background:#8e8e93}ol{padding-left:22px;margin:8px 0}li{margin:6px 0}
+.tip{color:#8e8e93;font-size:14px}
+code{background:rgba(127,127,127,.18);padding:1px 6px;border-radius:6px}
+</style></head><body>
+<h1>开启 iPhone 通话音频</h1>
+<p class="tip">局域网通话的听筒声音不需要做任何设置；要让 iPhone 的麦克风把你说的话送回设备（双向通话），浏览器要求页面是 HTTPS。设备已自带本地证书，按下面 4 步信任一次即可，不需要外网。</p>
+<div class="card">
+<h2>1. 下载并安装证书</h2>
+<a class="btn" href="/ca.crt">下载 SIMGate 证书</a>
+<p class="tip">用 Safari 打开本页后点上面的按钮，会提示“此网站正尝试下载一个配置描述文件”，选择「允许」。</p>
+</div>
+<div class="card">
+<h2>2. 安装描述文件</h2>
+<p>打开 <b>设置</b> → 顶部「已下载描述文件」（或 <b>通用 → VPN 与设备管理</b>）→ 选中 <b>SIMGate Local CA</b> → 安装。</p>
+</div>
+<div class="card">
+<h2>3. 信任证书</h2>
+<p>打开 <b>设置 → 通用 → 关于本机 → 证书信任设置</b>，打开 <b>SIMGate Local CA</b> 的开关。</p>
+</div>
+<div class="card">
+<h2>4. 用 HTTPS 打开并重新配对</h2>
+<a class="btn" href="%s">打开 %s</a>
+<p class="tip">第一次打开 HTTPS 地址后需要重新配对一次（配对码在设备上运行 <code>/usr/bin/simgated pair</code> 生成，或在 <code>http://%s:7681</code> 的终端里运行）。配对后把页面「添加到主屏幕」，之后直接打开即可双向通话。</p>
+</div>
+</body></html>`
+
+func (s *Server) httpsPort() string {
+	if s.httpsSv == nil {
+		return ""
+	}
+	_, port, err := net.SplitHostPort(s.httpsSv.Addr)
+	if err != nil {
+		return ""
+	}
+	return port
+}
+
+// ---------------------------------------------------------------- fan-out
+
+func (s *Server) fanout() {
+	for ev := range s.modem.Events() {
+		if ev.Type == "call.update" && ev.Call != nil && ev.Call.State == "ended" {
+			s.closeAudio(ev.Call.ID)
+		}
+		s.subMu.Lock()
+		for _, ch := range s.subs {
+			select {
+			case ch <- ev:
+			default:
+			}
+		}
+		s.subMu.Unlock()
+	}
+}
+
+func (s *Server) closeAudio(callID string) {
+	s.audioMu.Lock()
+	defer s.audioMu.Unlock()
+	if a, ok := s.audio[callID]; ok {
+		_ = a.Close()
+		delete(s.audio, callID)
+	}
+}
+
+// ---------------------------------------------------------------- auth
+
+type ctxKey int
+
+const clientKey ctxKey = 1
+
+func (s *Server) tokenFromRequest(r *http.Request) string {
+	h := r.Header.Get("Authorization")
+	if strings.HasPrefix(strings.ToLower(h), "bearer ") {
+		return strings.TrimSpace(h[7:])
+	}
+	return r.URL.Query().Get("token")
+}
+
+func (s *Server) clientByToken(token string) *Client {
+	if token == "" {
+		return nil
+	}
+	h := sha256.Sum256([]byte(token))
+	want := hex.EncodeToString(h[:])
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.clients {
+		if subtle.ConstantTimeCompare([]byte(s.clients[i].TokenHash), []byte(want)) == 1 {
+			c := s.clients[i]
+			return &c
+		}
+	}
+	return nil
+}
+
+func (s *Server) auth(h func(w http.ResponseWriter, r *http.Request, c *Client)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		c := s.clientByToken(s.tokenFromRequest(r))
+		if c == nil {
+			writeErr(w, http.StatusUnauthorized, "未配对或令牌无效")
+			return
+		}
+		h(w, r, c)
+	}
+}
+
+// ---------------------------------------------------------------- handlers
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func decodeJSON(r *http.Request, v any) error {
+	ct := r.Header.Get("Content-Type")
+	if !strings.Contains(ct, "application/json") {
+		return errors.New("Content-Type must be application/json")
+	}
+	defer r.Body.Close()
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	return dec.Decode(v)
+}
+
+// audioCapable is an optional interface a backend implements to say whether
+// voice PCM is usable at runtime (e.g. AT only when arecord/aplay are set).
+type audioCapable interface{ AudioAvailable() bool }
+
+func (s *Server) audioAvailable() bool {
+	if c, ok := s.modem.(audioCapable); ok {
+		return c.AudioAvailable()
+	}
+	return true
+}
+
+func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"product":   "SIMGate",
+		"version":   s.cfg.Version,
+		"device_id": s.cfg.DeviceID,
+		"name":      s.cfg.DeviceName,
+		"backend":   s.modem.Name(),
+		"paired":    s.HasClients(),
+		"audio":     s.audioAvailable(),
+		"https":     s.httpsPort(),
+	})
+}
+
+func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Code string `json:"code"`
+		Name string `json:"name"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误: "+err.Error())
+		return
+	}
+	if req.Name == "" {
+		req.Name = "device"
+	}
+	pc, err := readPairCode(s.cfg.PairFile)
+	if err != nil || pc.Code == "" || time.Now().Unix() > pc.Expires {
+		writeErr(w, http.StatusForbidden, "配对未开启或已过期：请在设备上运行 `simgated pair`")
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Code)), []byte(pc.Code)) != 1 {
+		writeErr(w, http.StatusForbidden, "配对码不正确")
+		return
+	}
+	token := randHex(32)
+	c := Client{ID: randHex(4), Name: req.Name, TokenHash: sha256Hex(token), CreatedAt: time.Now()}
+	s.mu.Lock()
+	s.clients = append(s.clients, c)
+	s.mu.Unlock()
+	if err := s.saveState(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "保存配对信息失败")
+		return
+	}
+	_ = os.Remove(s.cfg.PairFile) // one-shot code
+	writeJSON(w, http.StatusOK, map[string]any{
+		"token":     token,
+		"client":    c,
+		"device_id": s.cfg.DeviceID,
+		"name":      s.cfg.DeviceName,
+	})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, c *Client) {
+	st, err := s.modem.Status(r.Context())
+	if err != nil {
+		st = modem.Status{Backend: s.modem.Name(), Error: err.Error()}
+	}
+	calls, _ := s.modem.ActiveCalls(r.Context())
+	if calls == nil {
+		calls = []modem.Call{}
+	}
+	pairOpen := false
+	if pc, err := readPairCode(s.cfg.PairFile); err == nil && pc.Code != "" && time.Now().Unix() <= pc.Expires {
+		pairOpen = true
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"modem":     st,
+		"calls":     calls,
+		"device":    map[string]any{"id": s.cfg.DeviceID, "name": s.cfg.DeviceName, "version": s.cfg.Version, "backend": s.modem.Name(), "uptime": int(time.Since(s.startedAt).Seconds())},
+		"relay":     s.relayState(),
+		"pair_open": pairOpen,
+	})
+}
+
+func (s *Server) handleSMSList(w http.ResponseWriter, r *http.Request, c *Client) {
+	list, err := s.modem.ListSMS(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if list == nil {
+		list = []modem.SMS{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sms": list})
+}
+
+func (s *Server) handleSMSSend(w http.ResponseWriter, r *http.Request, c *Client) {
+	var req struct {
+		To   string `json:"to"`
+		Text string `json:"text"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if req.To == "" || req.Text == "" {
+		writeErr(w, http.StatusBadRequest, "收件人和内容不能为空")
+		return
+	}
+	sms, err := s.modem.SendSMS(r.Context(), req.To, req.Text)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sms": sms})
+}
+
+func (s *Server) handleCalls(w http.ResponseWriter, r *http.Request, c *Client) {
+	calls, err := s.modem.ActiveCalls(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if calls == nil {
+		calls = []modem.Call{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"calls": calls})
+}
+
+func (s *Server) handleDial(w http.ResponseWriter, r *http.Request, c *Client) {
+	var req struct {
+		Number string `json:"number"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.Number == "" {
+		writeErr(w, http.StatusBadRequest, "需要号码")
+		return
+	}
+	call, err := s.modem.Dial(r.Context(), req.Number)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"call": call})
+}
+
+func (s *Server) handleAnswer(w http.ResponseWriter, r *http.Request, c *Client) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.ID == "" {
+		writeErr(w, http.StatusBadRequest, "需要通话 id")
+		return
+	}
+	if err := s.modem.Answer(r.Context(), req.ID); err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleHangup(w http.ResponseWriter, r *http.Request, c *Client) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.ID == "" {
+		writeErr(w, http.StatusBadRequest, "需要通话 id")
+		return
+	}
+	if err := s.modem.Hangup(r.Context(), req.ID); err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.closeAudio(req.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleClients(w http.ResponseWriter, r *http.Request, c *Client) {
+	s.mu.Lock()
+	out := make([]map[string]any, 0, len(s.clients))
+	for _, cl := range s.clients {
+		out = append(out, map[string]any{"id": cl.ID, "name": cl.Name, "created_at": cl.CreatedAt})
+	}
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"clients": out})
+}
+
+func (s *Server) handleClientDelete(w http.ResponseWriter, r *http.Request, c *Client) {
+	id := r.PathValue("id")
+	s.mu.Lock()
+	kept := s.clients[:0]
+	found := false
+	for _, cl := range s.clients {
+		if cl.ID == id {
+			found = true
+			continue
+		}
+		kept = append(kept, cl)
+	}
+	s.clients = kept
+	s.mu.Unlock()
+	if !found {
+		writeErr(w, http.StatusNotFound, "客户端不存在")
+		return
+	}
+	_ = s.saveState()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ---------------------------------------------------------------- events
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, c *Client) {
+	fl, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	ch := make(chan modem.Event, 32)
+	s.subMu.Lock()
+	s.subSeq++
+	id := s.subSeq
+	s.subs[id] = ch
+	s.subMu.Unlock()
+	defer func() {
+		s.subMu.Lock()
+		delete(s.subs, id)
+		s.subMu.Unlock()
+	}()
+
+	fmt.Fprint(w, "retry: 3000\n\n")
+	fl.Flush()
+	ping := time.NewTicker(20 * time.Second)
+	defer ping.Stop()
+	for {
+		select {
+		case ev := <-ch:
+			b, _ := json.Marshal(ev)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, b)
+			fl.Flush()
+		case <-ping.C:
+			fmt.Fprint(w, ": ping\n\n")
+			fl.Flush()
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+
+// ---------------------------------------------------------------- audio
+
+func (s *Server) audioFor(callID string) (modem.AudioSession, error) {
+	s.audioMu.Lock()
+	defer s.audioMu.Unlock()
+	if a, ok := s.audio[callID]; ok {
+		return a, nil
+	}
+	a, err := s.modem.OpenAudio(context.Background(), callID)
+	if err != nil {
+		return nil, err
+	}
+	s.audio[callID] = a
+	return a, nil
+}
+
+func (s *Server) handleAudioOut(w http.ResponseWriter, r *http.Request, c *Client) {
+	callID := r.URL.Query().Get("call")
+	if callID == "" {
+		writeErr(w, http.StatusBadRequest, "需要 call 参数")
+		return
+	}
+	a, err := s.audioFor(callID)
+	if err != nil {
+		if errors.Is(err, modem.ErrNoAudio) || errors.Is(err, modem.ErrUnsupported) {
+			writeErr(w, http.StatusNotImplemented, err.Error())
+			return
+		}
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	fl, _ := w.(http.Flusher)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if fl != nil {
+		fl.Flush()
+	}
+	buf := make([]byte, 640)
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		default:
+		}
+		n, err := a.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) handleAudioIn(w http.ResponseWriter, r *http.Request, c *Client) {
+	callID := r.URL.Query().Get("call")
+	if callID == "" {
+		writeErr(w, http.StatusBadRequest, "需要 call 参数")
+		return
+	}
+	a, err := s.audioFor(callID)
+	if err != nil {
+		if errors.Is(err, modem.ErrNoAudio) || errors.Is(err, modem.ErrUnsupported) {
+			writeErr(w, http.StatusNotImplemented, err.Error())
+			return
+		}
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	defer r.Body.Close()
+	buf := make([]byte, 640)
+	for {
+		n, rerr := r.Body.Read(buf)
+		if n > 0 {
+			if _, werr := a.Write(buf[:n]); werr != nil {
+				writeErr(w, http.StatusBadGateway, werr.Error())
+				return
+			}
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ---------------------------------------------------------------- helpers
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		// crypto/rand failing is unrecoverable; fall back to time-based.
+		for i := range b {
+			b[i] = byte(time.Now().UnixNano() >> (i * 7))
+		}
+	}
+	return hex.EncodeToString(b)
+}
+
+func randInt(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	v := int(b[0])<<24 | int(b[1])<<16 | int(b[2])<<8 | int(b[3])
+	if v < 0 {
+		v = -v
+	}
+	return v % n
+}
+
+func sha256Hex(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:])
+}

@@ -1,0 +1,19 @@
+[Unit]
+Description=SIMGate relay (device tunnels + reverse proxy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/simgaterelay -control :7443 -http 127.0.0.1:8080 -devices-file /etc/simgate/relay-devices.json
+Restart=always
+RestartSec=3
+# Put a TLS terminator (Caddy/Nginx) in front of 127.0.0.1:8080, e.g. Caddy:
+#   relay.example.com {
+#       reverse_proxy 127.0.0.1:8080
+#   }
+# /etc/simgate/relay-devices.json: {"deviceID":"deviceSecret"}
+# Do not expose :7443 without a VPN or firewall restriction: it is a raw TCP tunnel.
+
+[Install]
+WantedBy=multi-user.target

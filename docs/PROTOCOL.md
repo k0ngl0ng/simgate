@@ -1,0 +1,176 @@
+# SIMGate 协议说明（v1）
+
+设备 API 以 `simgated` 的 HTTP 端口为根（默认 `:8080`）。经中继访问时前缀为 `/d/<deviceID>/`，路径与请求体完全相同。
+
+## 1. 认证与配对
+
+### 1.1 获取配对码（设备端本地）
+
+```sh
+simgated pair            # 写 /tmp/simgate-pair.json：{"code":"123456","expires":<unix>}
+```
+
+码 6 位数字，默认 120 秒有效，一次使用后立即删除。
+
+### 1.2 配对
+
+```
+POST /api/v1/pair
+Content-Type: application/json
+
+{"code":"123456","name":"iPhone"}
+```
+
+成功 `200`：
+
+```json
+{
+  "token": "<64 位 hex>",
+  "device_id": "bd17e4b9",
+  "name": "设备名称",
+  "client": {"id":"e587215d","name":"iPhone","token_hash":"...","created_at":"..."}
+}
+```
+
+失败：
+- `403` `{"error":"配对未开启或已过期…"}` — 没有配对码 / 已过期 / 已用
+- `403` `{"error":"配对码不正确"}`
+
+### 1.3 鉴权
+
+除 `/api/v1/info`、`/api/v1/pair` 外，一律带：
+
+```
+Authorization: Bearer <token>
+```
+
+`EventSource`（SSE）与 `fetch` 流可用查询参数：`?token=<token>`。服务端只保存 token 的 SHA-256。
+
+## 2. 资源
+
+### GET /api/v1/info（无鉴权）
+
+```json
+{"product":"SIMGate","version":"0.1.0","device_id":"bd17e4b9","name":"F50","backend":"at","paired":true}
+```
+
+### GET /api/v1/status
+
+```json
+{
+  "modem": {
+    "backend":"at","present":true,"registered":true,"operator":"CHINA MOBILE",
+    "signal":4,"number":"+86138...","model":"...","imei":"..."
+  },
+  "calls":[{"id":"at-1","number":"+8613800138000","dir":"in","state":"ringing","started_at":"..."}],
+  "device":{"id":"bd17e4b9","name":"F50","version":"0.1.0","backend":"at","uptime":141685},
+  "relay":"connected",
+  "pair_open":false
+}
+```
+
+`signal` 为 0–5。`call.state` ∈ `dialing|alerting|ringing|active|held|ended`。
+`relay` ∈ `disabled|connecting|connected|disconnected`。
+
+### GET /api/v1/sms → `{"sms":[...]}`
+
+```json
+{"id":"at-3","dir":"in","peer":"+8613800138000","text":"验证码 123456",
+ "ts":"2026-12-26T09:10:00+08:00","read":false,"status":""}
+```
+
+`dir` ∈ `in|out`；`out` 的 `status` ∈ `pending|sent|failed`。新到在前。
+
+### POST /api/v1/sms
+
+```json
+{"to":"10086","text":"余额"}
+```
+
+返回 `{"sms": {...}}`。文本经 UCS2 编码（中文可用）；单条 ≤ 70 字符（AT 文本模式限制）。
+
+### 通话
+
+| 请求 | 说明 |
+|---|---|
+| `POST /api/v1/call/dial` `{"number":"10010"}` | 返回 `{"call":{...}}`，状态 `dialing` |
+| `POST /api/v1/call/answer` `{"id":"at-1"}` | 接听来电（`ATA`） |
+| `POST /api/v1/call/hangup` `{"id":"at-1"}` | 挂断（`ATH`），同时关闭该通话的音频会话 |
+| `GET /api/v1/calls` | `{"calls":[...]}` 活动通话 |
+
+### 客户端管理
+
+- `GET /api/v1/clients` → `{"clients":[{"id","name","created_at"}]}`
+- `DELETE /api/v1/clients/{id}` → `{"ok":true}`，该客户端的 token 立即失效
+
+## 3. 事件流（SSE）
+
+```
+GET /api/v1/events?token=<token>
+Accept: text/event-stream
+```
+
+响应：
+
+```
+retry: 3000
+
+event: call.update
+data: {"type":"call.update","call":{"id":"at-1","state":"active",...}}
+
+event: sms.new
+data: {"type":"sms.new","sms":{...}}
+
+event: status
+data: {"type":"status","status":{...}}
+```
+
+客户端每 5 秒可再轮询一次 `/status` 作为兜底。服务端每 20 秒发一行 `: ping` 心跳。
+
+## 4. 语音音频（实验性）
+
+- 格式：**PCM，8 kHz，单声道，S16LE（小端有符号 16 位）**，16000 字节/秒
+- 下行（设备→客户端）：`GET /api/v1/audio/out?call=<callID>`，`application/octet-stream`，持续分块（chunked），随通话结束而结束
+- 上行（客户端→设备）：`POST /api/v1/audio/in?call=<callID>`，原始 body 流，可多次追加
+- 无音频通路时返回 `501 {"error":"modem: voice audio not available"}`
+- 裸 PCM 未加密：只在可信局域网或加密隧道中使用
+
+## 5. 中继协议
+
+### 5.1 设备 → 中继（控制连接）
+
+设备主动 TCP 连接 relay 的控制端口（默认 `:7443`），首行握手：
+
+```
+SIMGATE/1 <deviceID> <secret>\n
+```
+
+随后在同一连接上运行 [Yamux](https://github.com/hashicorp/yamux)（对称多路复用）。relay 校验 `deviceID/secret`，拒绝不匹配的连接。
+
+### 5.2 中继 → 设备（每请求一个 Yamux 流）
+
+对每个到达的 HTTP 请求，relay 打开一个新 Yamux 流，在线内写入一个标准的 HTTP/1.1 请求（`Connection: close`），读取响应后转发；HTTP 语义（方法、头、流式 body、SSE、chunked）原样保留。
+
+请求路径映射：
+
+```
+GET https://relay.example.com/d/<deviceID>/api/v1/status
+      ──►  设备 /api/v1/status
+```
+
+### 5.3 鉴权
+
+relay 只验证设备身份（`SIMGATE/1` 首行）；应用的用户鉴权仍由设备的 Bearer 机制完成（relay 不解析、不缓存 token）。relay 应按设备 ID 暴露可读的日志，但不得泄露 secret。
+
+## 6. AT 后端使用的命令
+
+| 功能 | 命令 |
+|---|---|
+| 探测/初始化 | `AT`、`ATE0`、`AT+CSCS="UCS2"`（失败回退）、`AT+CMGF=1`、`AT+CNMI=2,1,0,0,0` |
+| 短信列举 | `AT+CMGL="ALL"`（每 6 秒轮询，按内容去重） |
+| 发送短信 | `AT+CMGS="<num>"` → 等待 `>` → UCS2 hex + `\x1A` → 等待 `OK`/`+CMGS:` |
+| 通话状态 | `AT+CLCC`（每 2 秒轮询） |
+| 拨号 / 接听 / 挂断 | `ATD<num>;` / `ATA` / `ATH` |
+| 状态 | `AT+CSQ`、`AT+CREG?`、`AT+COPS?`、`AT+CGMM`、`AT+CGSN` |
+
+SCTS 时间戳按 GSM 格式 `yy/MM/dd,hh:mm:ss±zz` 解析，`zz` 为 15 分钟单位。

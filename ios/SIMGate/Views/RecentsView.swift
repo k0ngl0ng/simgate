@@ -1,0 +1,100 @@
+import SwiftUI
+
+struct RecentsView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                if model.history.isEmpty {
+                    VStack(spacing: 12) {
+                        EmptyHint(icon: "phone",
+                                  title: "暂无通话记录",
+                                  subtitle: "在「拨号键盘」拨打号码，或等待来电")
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        ForEach(model.history) { entry in
+                            Button {
+                                model.dial(entry.number)
+                            } label: {
+                                HistoryRow(entry: entry)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .listStyle(.plain)
+                }
+            }
+            .overlay(alignment: .top) {
+                if model.connection != .online {
+                    OfflineBanner(state: model.connection)
+                        .padding(.top, 6)
+                }
+            }
+            .navigationTitle("最近通话")
+        }
+    }
+}
+
+struct HistoryRow: View {
+    let entry: HistoryEntry
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: iconName)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(iconColor)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.number.isEmpty ? "未知号码" : entry.number)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(entry.outcome == "missed" ? Color.red : Color.primary)
+                    .lineLimit(1)
+                Text(detail)
+                    .font(.system(size: 14))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(Color(uiColor: .tertiaryLabel))
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+    }
+
+    private var iconName: String {
+        switch entry.outcome {
+        case "missed", "declined":
+            return "phone.down.fill"
+        default:
+            return entry.dir == "out" ? "phone.arrow.up.right" : "phone.arrow.down.left"
+        }
+    }
+
+    private var iconColor: Color {
+        if entry.outcome == "missed" || entry.outcome == "declined" { return .red }
+        return .secondary
+    }
+
+    private var detail: String {
+        var parts: [String] = []
+        switch entry.outcome {
+        case "missed":
+            parts.append("未接来电")
+        case "declined":
+            parts.append("已拒接")
+        case "in":
+            parts.append(entry.duration > 0 ? "已接听 \(DateFmt.clock(entry.duration))" : "已接听")
+        case "out":
+            parts.append(entry.duration > 0 ? "已拨出 \(DateFmt.clock(entry.duration))" : "未接通")
+        default:
+            break
+        }
+        parts.append(DateFmt.timeRecents(entry.date))
+        return parts.joined(separator: " · ")
+    }
+}

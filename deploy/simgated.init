@@ -1,0 +1,69 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/simgated — procd service for the SIMGate device daemon.
+#
+# Install:
+#   cp simgated /usr/bin/simgated && chmod +x /usr/bin/simgated
+#   cp deploy/simgated.init /etc/init.d/simgated && chmod +x /etc/init.d/simgated
+#   cp deploy/simgated.config /etc/config/simgated
+#   /etc/init.d/simgated enable && /etc/init.d/simgated start
+#
+# Open a pairing window:  /usr/bin/simgated pair
+
+START=95
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/bin/simgated
+
+start_service() {
+	config_load simgated || return 1
+
+	local enabled listen state name modem at baud audio_in audio_out rate
+	local relay relay_id relay_secret mdns
+
+	config_get_bool enabled main enabled 1
+	[ "$enabled" = "1" ] || return 0
+
+	config_get listen        main listen        ':8080'
+	config_get state         main state         '/etc/simgate'
+	config_get name          main name          ''
+	config_get modem         main modem         'mock'
+	config_get at            main at            ''
+	config_get baud          main baud          '115200'
+	config_get audio_in      main audio_in      ''
+	config_get audio_out     main audio_out     ''
+	config_get rate          main rate          '8000'
+	config_get relay         main relay         ''
+	config_get relay_id      main relay_id      ''
+	config_get relay_secret  main relay_secret  ''
+	config_get_bool mdns     main mdns          1
+
+	procd_open_instance
+	procd_set_param command "$PROG" \
+		-listen "$listen" \
+		-state "$state" \
+		-modem "$modem" \
+		-baud "$baud" \
+		-rate "$rate" \
+		-mdns="$mdns"
+	[ -n "$name" ]         && procd_append_param command -name "$name"
+	[ -n "$at" ]           && procd_append_param command -at "$at"
+	[ -n "$audio_in" ]     && procd_append_param command -audio-in "$audio_in"
+	[ -n "$audio_out" ]    && procd_append_param command -audio-out "$audio_out"
+	[ -n "$relay" ]        && procd_append_param command -relay "$relay"
+	[ -n "$relay_id" ]     && procd_append_param command -relay-id "$relay_id"
+	[ -n "$relay_secret" ] && procd_append_param command -relay-secret "$relay_secret"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger simgated
+}
+
+reload_service() {
+	stop
+	start
+}
