@@ -60,11 +60,22 @@ final class Notifier {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
+    /// Notification sound picked in Settings -> 声音 (default: classic
+    /// tri-tone written into Library/Sounds; "system" uses iPhone's default).
+    private func alertSound() -> UNNotificationSound {
+        let raw = UserDefaults.standard.string(forKey: "simgate.notificationTone") ?? ""
+        let tone = NotificationTone(rawValue: raw) ?? .tritone
+        if let name = SoundLibrary.shared.notificationFileName(for: tone) {
+            return UNNotificationSound(named: UNNotificationSoundName(name))
+        }
+        return .default
+    }
+
     private func post(id: String, title: String, body: String) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.sound = .default
+        content.sound = alertSound()
         let req = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
@@ -92,7 +103,7 @@ final class Notifier {
             let content = UNMutableNotificationContent()
             content.title = "来电"
             content.body = body
-            content.sound = .default
+            content.sound = alertSound()
             let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(0.1, delay), repeats: false)
             let req = UNNotificationRequest(identifier: "call-\(callID)-\(idx)", content: content, trigger: trigger)
             UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)

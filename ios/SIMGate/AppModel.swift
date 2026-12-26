@@ -46,6 +46,10 @@ final class AppModel: ObservableObject {
     /// app relies on the SSE event stream; while a call is live it polls at
     /// 1 s. Off keeps the original fixed 2 s fallback polling.
     @Published var batterySaver = false
+    /// Selected incoming-call ringtone and alert notification tone (raw
+    /// values of `Ringtone` / `NotificationTone`).
+    @Published var ringtone = Ringtone.classic.rawValue
+    @Published var notificationTone = NotificationTone.tritone.rawValue
     @Published var audioNotice: String?
     @Published var dtmfError: String?
     /// Background/locked incoming calls use the system CallKit UI when on;
@@ -83,6 +87,8 @@ final class AppModel: ObservableObject {
     private let historyKey = "simgate.history"
     private let keepAliveKey = "simgate.keepAlive"
     private let batterySaverKey = "simgate.batterySaver"
+    private let ringtoneKey = "simgate.ringtone"
+    private let notificationToneKey = "simgate.notificationTone"
     private let systemCallUIKey = "simgate.callkit"
 
     // MARK: - Init / persistence
@@ -98,6 +104,12 @@ final class AppModel: ObservableObject {
         keepAlive.enabled = keepAliveEnabled
         if UserDefaults.standard.object(forKey: "simgate.batterySaver") != nil {
             batterySaver = UserDefaults.standard.bool(forKey: "simgate.batterySaver")
+        }
+        if let r = UserDefaults.standard.string(forKey: "simgate.ringtone"), Ringtone(rawValue: r) != nil {
+            ringtone = r
+        }
+        if let t = UserDefaults.standard.string(forKey: "simgate.notificationTone"), NotificationTone(rawValue: t) != nil {
+            notificationTone = t
         }
         if UserDefaults.standard.object(forKey: "simgate.callkit") != nil {
             useSystemCallUI = UserDefaults.standard.bool(forKey: "simgate.callkit")
@@ -851,6 +863,35 @@ final class AppModel: ObservableObject {
     func setBatterySaver(_ on: Bool) {
         batterySaver = on
         UserDefaults.standard.set(on, forKey: batterySaverKey)
+    }
+
+    func setRingtone(_ id: String) {
+        guard Ringtone(rawValue: id) != nil else { return }
+        ringtone = id
+        UserDefaults.standard.set(id, forKey: ringtoneKey)
+        // Apply immediately if an incoming call is ringing in the foreground.
+        if ringingCallID != nil, isAppActive {
+            ringer.reload()
+        }
+    }
+
+    func setNotificationTone(_ id: String) {
+        guard NotificationTone(rawValue: id) != nil else { return }
+        notificationTone = id
+        UserDefaults.standard.set(id, forKey: notificationToneKey)
+    }
+
+    func previewRingtone() {
+        SoundPreview.shared.playRingtone(ringtone)
+    }
+
+    func previewNotificationTone() {
+        let tone = NotificationTone(rawValue: notificationTone) ?? .tritone
+        SoundPreview.shared.playNotification(tone)
+    }
+
+    func stopSoundPreview() {
+        SoundPreview.shared.stop()
     }
 
     func setSystemCallUI(_ on: Bool) {

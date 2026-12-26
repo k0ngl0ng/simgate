@@ -59,6 +59,31 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Picker("来电铃声", selection: Binding(
+                        get: { model.ringtone },
+                        set: { model.setRingtone($0) }
+                    )) {
+                        ForEach(Ringtone.allCases) { r in
+                            Text(r.title).tag(r.rawValue)
+                        }
+                    }
+                    Button("试听来电铃声") { model.previewRingtone() }
+                    Picker("通知提示音", selection: Binding(
+                        get: { model.notificationTone },
+                        set: { model.setNotificationTone($0) }
+                    )) {
+                        ForEach(NotificationTone.allCases) { t in
+                            Text(t.title).tag(t.rawValue)
+                        }
+                    }
+                    Button("试听通知提示音") { model.previewNotificationTone() }
+                } header: {
+                    Text("声音")
+                } footer: {
+                    Text("来电铃声默认是 iOS 经典马林巴，用于 App 内来电页和后台兜底响铃；通知提示音默认是经典三全音，用于短信、未接来电与来电提醒。系统 CallKit 全屏来电的铃声由 iPhone 系统「电话铃声」决定，App 无法修改。")
+                }
+
+                Section {
                     Toggle("后台来电使用系统界面", isOn: Binding(
                         get: { model.useSystemCallUI },
                         set: { model.setSystemCallUI($0) }
@@ -89,6 +114,7 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
+            .onDisappear { model.stopSoundPreview() }
             .confirmationDialog("确定解除配对？", isPresented: $showUnpair, titleVisibility: .visible) {
                 Button("解除配对", role: .destructive) { model.unpair() }
                 Button("取消", role: .cancel) {}
@@ -122,7 +148,7 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0"
     }
 
     private var appBuild: String {
