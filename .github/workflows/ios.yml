@@ -27,11 +27,18 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             SYMROOT="$PWD/build" \
+            MARKETING_VERSION=0.3.0 \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
             build
+
+      - name: Verify stamped version
+        run: |
+          cd ios
+          plutil -p build/Release-iphoneos/SIMGate.app/Info.plist | grep -E "CFBundleShortVersionString|CFBundleVersion"
 
       - name: Package unsigned IPA
         run: |

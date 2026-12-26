@@ -42,6 +42,10 @@ final class AppModel: ObservableObject {
     @Published var pairing = false
     @Published var baseURLText = "https://192.168.9.1:8443"
     @Published var keepAliveEnabled = true
+    /// Battery saver: idle status polling backs off from 2 s to 15 s and the
+    /// app relies on the SSE event stream; while a call is live it polls at
+    /// 1 s. Off keeps the original fixed 2 s fallback polling.
+    @Published var batterySaver = false
     @Published var audioNotice: String?
     @Published var dtmfError: String?
     /// Background/locked incoming calls use the system CallKit UI when on;
@@ -78,6 +82,7 @@ final class AppModel: ObservableObject {
 
     private let historyKey = "simgate.history"
     private let keepAliveKey = "simgate.keepAlive"
+    private let batterySaverKey = "simgate.batterySaver"
     private let systemCallUIKey = "simgate.callkit"
 
     // MARK: - Init / persistence
@@ -91,6 +96,9 @@ final class AppModel: ObservableObject {
             keepAliveEnabled = UserDefaults.standard.bool(forKey: "simgate.keepAlive")
         }
         keepAlive.enabled = keepAliveEnabled
+        if UserDefaults.standard.object(forKey: "simgate.batterySaver") != nil {
+            batterySaver = UserDefaults.standard.bool(forKey: "simgate.batterySaver")
+        }
         if UserDefaults.standard.object(forKey: "simgate.callkit") != nil {
             useSystemCallUI = UserDefaults.standard.bool(forKey: "simgate.callkit")
         } else {
@@ -201,7 +209,32 @@ final class AppModel: ObservableObject {
                 if tick % 6 == 0 { await refreshInfo() }
             }
             tick += 1
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await waitBeforeNextPoll()
+        }
+    }
+
+    /// Seconds until the next status poll. Normal mode keeps the fixed 2 s
+    /// fallback. Saver mode is event-driven: 15 s while idle, 1 s while a
+    /// call is live so connection / audio start stays quick.
+    private func pollInterval() -> Double {
+        guard batterySaver else { return 2 }
+        let inCall = !liveCallIDs.isEmpty || focusCall != nil || ringingCallID != nil
+        return inCall ? 1 : 15
+    }
+
+    /// Sleeps until the next poll, in short slices so a call starting (or the
+    /// saver toggle changing) shortens the wait instead of sleeping the whole
+    /// idle interval.
+    private func waitBeforeNextPoll() async {
+        let start = Date()
+        var target = pollInterval()
+        while !Task.isCancelled {
+            let elapsed = Date().timeIntervalSince(start)
+            if elapsed >= target { return }
+            let step = min(target - elapsed, 0.5)
+            try? await Task.sleep(nanoseconds: UInt64(step * 1_000_000_000))
+            let next = pollInterval()
+            if next < target { target = next }
         }
     }
 
@@ -813,6 +846,11 @@ final class AppModel: ObservableObject {
             keepAlive.disable()
             keepAlive.enabled = false
         }
+    }
+
+    func setBatterySaver(_ on: Bool) {
+        batterySaver = on
+        UserDefaults.standard.set(on, forKey: batterySaverKey)
     }
 
     func setSystemCallUI(_ on: Bool) {

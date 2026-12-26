@@ -19,7 +19,7 @@ struct SettingsView: View {
                     infoRow("固件版本", model.info?.version ?? "—")
                 }
 
-                Section("连接") {
+                Section {
                     infoRow("服务器", model.baseURLText)
                     HStack {
                         Text("状态")
@@ -43,11 +43,19 @@ struct SettingsView: View {
                         get: { model.keepAliveEnabled },
                         set: { model.setKeepAlive($0) }
                     ))
+                    Toggle("省电模式", isOn: Binding(
+                        get: { model.batterySaver },
+                        set: { model.setBatterySaver($0) }
+                    ))
                     NavigationLink {
                         AudioDiagnosticsView()
                     } label: {
                         Text("通话音频")
                     }
+                } header: {
+                    Text("连接")
+                } footer: {
+                    Text("省电模式：平时靠事件流即时更新，空闲每 15 秒、通话中每 1 秒才向设备查询一次，减少后台唤醒和耗电；关闭时固定每 2 秒轮询。开启后若事件流断开，恢复可能慢几秒。")
                 }
 
                 Section {
@@ -69,10 +77,15 @@ struct SettingsView: View {
                     Text("解除后本机将删除访问令牌。设备上的已配对客户端可以在网页控制台的「设备」页移除。")
                 }
 
-                Section("关于") {
+                Section {
                     infoRow("应用", "SIMGate for iOS")
                     infoRow("版本", appVersion)
+                    if !appBuild.isEmpty {
+                        infoRow("构建号", appBuild)
+                    }
                     infoRow("说明", "局域网通话 / 短信网关客户端，不经过公网服务器。")
+                } footer: {
+                    Text("构建号由 GitHub Actions 每次构建自动递增，安装新 IPA 后可在「设置 → 关于」核对是否已更新。")
                 }
             }
             .navigationTitle("设置")
@@ -109,9 +122,11 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
-        let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-        return "\(v) (\(b))"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0"
+    }
+
+    private var appBuild: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
     }
 }
 
