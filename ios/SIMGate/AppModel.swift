@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import AVFoundation
+import UIKit
 
 enum ConnectionState: Equatable {
     case connecting
@@ -56,6 +57,8 @@ final class AppModel: ObservableObject {
     /// otherwise the app's own ringtone + notification reminders are used and
     /// tapping the notification opens the full-screen incoming screen.
     @Published var useSystemCallUI = true
+    /// Currently applied alternate app icon name (nil = default AppIcon).
+    @Published var appIconName: String?
 
     let callAudio = CallAudio()
     private let ringer = Ringer()
@@ -130,6 +133,7 @@ final class AppModel: ObservableObject {
             api = APIClient(base: base, token: token, ca: ca)
             paired = true
         }
+        appIconName = UIApplication.shared.alternateIconName
         Notifier.shared.requestPermission()
         // System incoming-call UI (CallKit) callbacks.
         CallKitBridge.shared.onAnswer = { [weak self] id in
@@ -903,6 +907,21 @@ final class AppModel: ObservableObject {
 
     func stopSoundPreview() {
         SoundPreview.shared.stop()
+    }
+
+    /// Switch the home-screen icon. `nil` selects the default icon.
+    func setAppIcon(_ alternateName: String?) {
+        guard UIApplication.shared.supportsAlternateIcons else { return }
+        guard UIApplication.shared.alternateIconName != alternateName else { return }
+        UIApplication.shared.setAlternateIconName(alternateName) { [weak self] error in
+            Task { @MainActor in
+                if let error {
+                    self?.lastError = "切换图标失败：\(error.localizedDescription)"
+                } else {
+                    self?.appIconName = alternateName
+                }
+            }
+        }
     }
 
     func setSystemCallUI(_ on: Bool) {

@@ -77,6 +77,14 @@ struct SettingsView: View {
                     Text("来电铃声默认「马林巴琴」，用于 App 内来电页和后台兜底响铃；通知提示音默认「音符」，用于短信、未接来电与来电提醒。可在选择页使用 App 内置音色，也可以直接选用 iPhone 内置的系统声音（提示音、经典短信音、系统铃声等）。系统 CallKit 全屏来电的铃声由 iPhone 系统「电话铃声」决定，App 无法修改。")
                 }
 
+                Section("外观") {
+                    NavigationLink {
+                        IconPickerView()
+                    } label: {
+                        soundRow("应用图标", currentIconTitle)
+                    }
+                }
+
                 Section {
                     Toggle("后台来电使用系统界面", isOn: Binding(
                         get: { model.useSystemCallUI },
@@ -139,6 +147,10 @@ struct SettingsView: View {
         }
     }
 
+    private var currentIconTitle: String {
+        AppIconOption.all.first(where: { $0.alternateName == model.appIconName })?.title ?? "信号"
+    }
+
     private var signalText: String {
         guard let s = model.status?.modem?.signal else { return "—" }
         return "\(s)/5"
@@ -153,7 +165,7 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.1"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0"
     }
 
     private var appBuild: String {
@@ -276,6 +288,89 @@ struct SoundPickerView: View {
             action()
         }
         .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
+    }
+}
+
+struct AppIconOption: Identifiable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let alternateName: String?
+    let previewAsset: String
+
+    static let all: [AppIconOption] = [
+        AppIconOption(id: "default", title: "信号", subtitle: "默认", alternateName: nil, previewAsset: "IconPreviewSignal"),
+        AppIconOption(id: "phone", title: "电话", subtitle: "iPhone 原生风格", alternateName: "AppIconPhone", previewAsset: "IconPreviewPhone"),
+        AppIconOption(id: "bluephone", title: "蓝底电话", subtitle: "蓝色听筒", alternateName: "AppIconBluePhone", previewAsset: "IconPreviewBluePhone"),
+        AppIconOption(id: "messages", title: "信息", subtitle: "绿色气泡", alternateName: "AppIconMessages", previewAsset: "IconPreviewMessages"),
+        AppIconOption(id: "dark", title: "深色信号", subtitle: "深色模式", alternateName: "AppIconDark", previewAsset: "IconPreviewDark"),
+    ]
+}
+
+struct IconPickerView: View {
+    @EnvironmentObject var model: AppModel
+
+    private let columns = [GridItem(.adaptive(minimum: 96), spacing: 18)]
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: columns, spacing: 22) {
+                ForEach(AppIconOption.all) { option in
+                    iconCell(option)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+
+            Text("点击图标即可切换；iOS 会弹出一次「已更改图标」确认提示，属正常现象。切换图标仅影响主屏幕显示，不会影响配对、短信记录和通话设置。")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .padding(.horizontal, 24)
+                .padding(.top, 18)
+                .padding(.bottom, 24)
+        }
+        .navigationTitle("应用图标")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func iconCell(_ option: AppIconOption) -> some View {
+        let selected = model.appIconName == option.alternateName
+        return VStack(spacing: 8) {
+            ZStack(alignment: .bottomTrailing) {
+                Image(option.previewAsset)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 76, height: 76)
+                    .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 17, style: .continuous)
+                            .strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 2.5)
+                    )
+                    .shadow(color: .black.opacity(0.12), radius: 4, x: 0, y: 2)
+                if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.white, Color.accentColor)
+                        .offset(x: 5, y: 5)
+                }
+            }
+            VStack(spacing: 1) {
+                Text(option.title)
+                    .font(.subheadline.weight(selected ? .semibold : .regular))
+                    .foregroundColor(.primary)
+                Text(option.subtitle)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            model.setAppIcon(option.alternateName)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(option.title)，\(option.subtitle)")
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
     }
 }
