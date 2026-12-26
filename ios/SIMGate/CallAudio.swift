@@ -46,9 +46,13 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
 
     // MARK: - Lifecycle
 
+    /// Start the bidirectional audio for an active call. Reuses a prewarmed
+    /// engine (outgoing call while the far end was ringing) and, when the
+    /// call was answered from the CallKit system UI, waits for CallKit to
+    /// activate the audio session instead of activating it ourselves.
     @MainActor
     func start(api: APIClient, callID: String) async {
-        stopInternal()
+        stopStreams()
         generation += 1
         let gen = generation
         errorText = nil
@@ -63,16 +67,30 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         }
         guard gen == generation else { return }
 
+        var callKitManaged = CallKitBridge.shared.isManaging(callID: callID)
+        if callKitManaged {
+            let active = await CallKitBridge.shared.waitForAudioSessionActivation()
+            guard gen == generation else { return }
+            if !active { callKitManaged = false }
+        }
+
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
-            try session.setActive(true)
-            if speakerOn {
-                try? session.overrideOutputAudioPort(.speaker)
+            if engine == nil || !isRunning {
+                if !callKitManaged {
+                    try configureSession()
+                }
+                try startEngine()
             } else {
-                try? session.overrideOutputAudioPort(.none)
+                // Prewarmed engine: refresh the session and drop microphone
+                // samples captured before the call became active.
+                if !callKitManaged {
+                    try? configureSession()
+                }
+                micLock.lock()
+                micSamples.removeAll(keepingCapacity: true)
+                micLock.unlock()
+                player?.play()
             }
-            try startEngine()
             startDownlink(api: api, callID: callID)
             // The device waits up to ~3 s for the vendor voice scene to become
             // active before opening the PCM taps, so stay here until the
@@ -104,9 +122,37 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         stopInternal()
     }
 
+    /// Start the voice session and engine ahead of time so an outgoing call
+    /// does not pay the setup cost once the far end answers. `start(...)`
+    /// reuses the running engine and clears the pre-call microphone frames.
     @MainActor
-    private func stopInternal() {
-        isRunning = false
+    func prewarm() async {
+        guard engine == nil, !isRunning else { return }
+        let granted = await requestMicPermission()
+        guard granted, engine == nil, !isRunning else { return }
+        do {
+            try configureSession()
+            try startEngine()
+        } catch {
+            // start() will retry and report when the call becomes active.
+        }
+    }
+
+    @MainActor
+    private func configureSession() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+        try session.setActive(true)
+        if speakerOn {
+            try? session.overrideOutputAudioPort(.speaker)
+        } else {
+            try? session.overrideOutputAudioPort(.none)
+        }
+    }
+
+    /// Tear down the HTTP streams only, keeping a running audio engine.
+    @MainActor
+    private func stopStreams() {
         isStreaming = false
         uplinkTask?.cancel()
         uplinkTask = nil
@@ -115,6 +161,15 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         downSession?.invalidateAndCancel()
         downSession = nil
         downDelegate = nil
+        downLock.lock()
+        carry.removeAll(keepingCapacity: false)
+        pendingDownFrames = 0
+        downLock.unlock()
+    }
+
+    @MainActor
+    private func stopEngine() {
+        isRunning = false
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
         }
@@ -126,14 +181,16 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         micLock.lock()
         micSamples.removeAll(keepingCapacity: false)
         micLock.unlock()
-        downLock.lock()
-        carry.removeAll(keepingCapacity: false)
-        pendingDownFrames = 0
-        downLock.unlock()
         let session = AVAudioSession.sharedInstance()
         if session.category.rawValue == AVAudioSession.Category.playAndRecord.rawValue {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
         }
+    }
+
+    @MainActor
+    private func stopInternal() {
+        stopStreams()
+        stopEngine()
     }
 
     // MARK: - User controls

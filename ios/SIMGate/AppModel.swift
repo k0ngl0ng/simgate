@@ -94,6 +94,16 @@ final class AppModel: ObservableObject {
             paired = true
         }
         Notifier.shared.requestPermission()
+        // System incoming-call UI (CallKit) callbacks.
+        CallKitBridge.shared.onAnswer = { [weak self] id in
+            Task { @MainActor in self?.answer(id) }
+        }
+        CallKitBridge.shared.onEnd = { [weak self] id in
+            Task { @MainActor in self?.systemEndedCall(id) }
+        }
+        CallKitBridge.shared.onReportFailed = { [weak self] id in
+            Task { @MainActor in self?.fallbackIncomingAlert(id) }
+        }
     }
 
     private func saveHistory() {
@@ -127,10 +137,12 @@ final class AppModel: ObservableObject {
         case .background:
             isAppActive = false
             keepAlive.start()
-            // If a call is already ringing, leave reminder notifications
-            // behind in case iOS suspends us before the caller gives up.
-            if let id = ringingCallID, let c = calls.first(where: { $0.id == id }) {
-                Notifier.shared.notifyIncomingCall(callID: id, number: c.number)
+            // A call still ringing when we leave the foreground is handed to
+            // CallKit so the lock screen / other apps get the full-screen
+            // incoming call UI instead of a banner.
+            if let id = ringingCallID,
+               let c = calls.first(where: { $0.id == id }) ?? callInfoMap[id] {
+                presentSystemIncoming(c)
             }
         default:
             break
@@ -341,19 +353,23 @@ final class AppModel: ObservableObject {
         focusCall = newFocus
         callScreenPresented = newFocus != nil
 
-        // Ringtone lifecycle
+        // Ringtone / incoming-call UI lifecycle
         if let f = newFocus, f.state == "ringing", f.dir == "in" {
             if ringingCallID != f.id {
                 if let old = ringingCallID {
                     Notifier.shared.cancelIncomingCall(old)
+                    CallKitBridge.shared.endCall(callID: old, reason: .answeredElsewhere)
                 }
                 ringingCallID = f.id
                 keepAlive.pause()
-                ringer.start()
-                if !isAppActive {
-                    Notifier.shared.notifyIncomingCall(callID: f.id, number: f.number)
+                if isAppActive {
+                    // Foreground: the app's own full-screen incoming screen.
+                    ringer.start()
+                } else {
+                    // Locked / background: CallKit system incoming call UI.
+                    presentSystemIncoming(f)
                 }
-            } else if callScreenPresented, ringer.isRinging, !ringerIsAudible {
+            } else if isAppActive, callScreenPresented, ringer.isRinging, !ringerIsAudible {
                 ringer.start()
             }
         } else if let old = ringingCallID {
@@ -367,14 +383,55 @@ final class AppModel: ObservableObject {
 
         // Audio lifecycle: only for the focused call once it is active.
         if let f = newFocus, f.state == "active" {
+            CallKitBridge.shared.markConnected(callID: f.id)
             ensureAudio(for: f)
+        } else if let f = newFocus, f.dir == "out",
+                  (f.state == "dialing" || f.state == "alerting"),
+                  (info?.audio ?? true) {
+            // Outgoing call before answer: warm the engine so the first
+            // voice frame does not pay AVAudioEngine start-up latency.
+            if audioCallID != nil { stopAudio() }
+            Task { [weak self] in await self?.callAudio.prewarm() }
         } else {
             stopAudio()
         }
     }
 
+    /// Show the system CallKit incoming-call screen (full screen, system
+    /// ringtone). Falls back to the local ringtone + reminder notifications
+    /// when CallKit cannot take the call.
+    private func presentSystemIncoming(_ call: Call) {
+        if CallKitBridge.shared.reportIncoming(callID: call.id, number: call.number) {
+            ringer.stop()
+            Notifier.shared.cancelIncomingCall(call.id)
+        } else {
+            ringer.start()
+            Notifier.shared.notifyIncomingCall(callID: call.id, number: call.number)
+        }
+    }
+
+    /// CallKit refused the report asynchronously: fall back to the local
+    /// ringtone + notifications so the call is still noticed.
+    private func fallbackIncomingAlert(_ callID: String) {
+        guard ringingCallID == callID, !isAppActive else { return }
+        if let c = calls.first(where: { $0.id == callID }) ?? callInfoMap[callID] {
+            ringer.start()
+            Notifier.shared.notifyIncomingCall(callID: callID, number: c.number)
+        }
+    }
+
+    /// The user ended/declined the call from the system CallKit UI.
+    private func systemEndedCall(_ callID: String) {
+        if let c = calls.first(where: { $0.id == callID }), c.state == "ringing", c.dir == "in" {
+            decline(callID)
+        } else {
+            hangup(callID)
+        }
+    }
+
     private func finishCall(_ call: Call) {
         Notifier.shared.cancelIncomingCall(call.id)
+        CallKitBridge.shared.endCall(callID: call.id)
         guard !historyRecorded.contains(call.id) else { return }
         historyRecorded.insert(call.id)
         let meta = callInfoMap[call.id] ?? call
@@ -447,7 +504,7 @@ final class AppModel: ObservableObject {
                     return
                 }
                 if attempt < 4 {
-                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    try? await Task.sleep(nanoseconds: 300_000_000)
                 }
             }
             if self.audioCallID == call.id && !self.callAudio.isStreaming {
@@ -542,6 +599,7 @@ final class AppModel: ObservableObject {
     }
 
     func decline(_ id: String) {
+        CallKitBridge.shared.endCall(callID: id, reason: .declinedElsewhere)
         declinedIDs.insert(id)
         if ringingCallID == id {
             ringingCallID = nil
@@ -558,6 +616,7 @@ final class AppModel: ObservableObject {
     /// an error popup; the call leaves the screen as soon as the request is
     /// accepted.
     func hangup(_ id: String) {
+        CallKitBridge.shared.endCall(callID: id)
         guard let api else {
             clearLocalCall(id)
             return
@@ -582,6 +641,7 @@ final class AppModel: ObservableObject {
     /// Remove a call locally and record it in history (used when the call is
     /// known to be over: hangup succeeded, or the device says it is gone).
     private func clearLocalCall(_ id: String) {
+        CallKitBridge.shared.endCall(callID: id)
         if ringingCallID == id {
             ringingCallID = nil
             ringer.stop()
@@ -663,6 +723,8 @@ final class AppModel: ObservableObject {
         callAudio.stop()
         ringer.stop()
         if let id = ringingCallID { Notifier.shared.cancelIncomingCall(id) }
+        for c in calls { CallKitBridge.shared.endCall(callID: c.id) }
+        if let id = ringingCallID { CallKitBridge.shared.endCall(callID: id) }
         hangingUpIDs = []
         keepAlive.disable()
         keepAlive.enabled = keepAliveEnabled

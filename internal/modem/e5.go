@@ -36,8 +36,9 @@ type E5 struct {
 	// on the modem and on the AT owner's pacing.
 	mmMu sync.Mutex
 
-	pollSMSInterval  time.Duration
-	pollCallInterval time.Duration
+	pollSMSInterval      time.Duration
+	pollCallInterval     time.Duration
+	pollLiveCallInterval time.Duration
 
 	mu        sync.Mutex
 	knownSMS  map[string]bool
@@ -58,14 +59,15 @@ const (
 // NewE5 builds the backend and starts the event polling loop.
 func NewE5() *E5 {
 	e := &E5{
-		events:           make(chan Event, 64),
-		closed:           make(chan struct{}),
-		pollSMSInterval:  4 * time.Second,
-		pollCallInterval: 2 * time.Second,
-		knownSMS:         map[string]bool{},
-		lastCalls:        map[string]Call{},
-		firstSeen:        map[string]time.Time{},
-		deadCalls:        map[string]bool{},
+		events:               make(chan Event, 64),
+		closed:               make(chan struct{}),
+		pollSMSInterval:      4 * time.Second,
+		pollCallInterval:     2 * time.Second,
+		pollLiveCallInterval: 300 * time.Millisecond,
+		knownSMS:             map[string]bool{},
+		lastCalls:            map[string]Call{},
+		firstSeen:            map[string]time.Time{},
+		deadCalls:            map[string]bool{},
 	}
 	go e.pollLoop()
 	return e
@@ -676,10 +678,21 @@ func (e *E5) Close() error {
 
 // ---------------------------------------------------------------- events
 
+// hasLiveCalls reports whether the last call poll saw a call still in
+// progress (dialing/alerting/ringing/active/held).
+func (e *E5) hasLiveCalls() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.lastCalls) > 0
+}
+
+// pollLoop polls calls quickly while a call is in progress so answer/active
+// state changes reach the phone without the 2 s idle latency, and stays at
+// the slow cadence while idle to keep mmcli quiet.
 func (e *E5) pollLoop() {
 	smsT := time.NewTicker(e.pollSMSInterval)
-	callT := time.NewTicker(e.pollCallInterval)
 	defer smsT.Stop()
+	callT := time.NewTimer(e.pollCallInterval)
 	defer callT.Stop()
 	for {
 		select {
@@ -689,6 +702,11 @@ func (e *E5) pollLoop() {
 			e.pollSMS()
 		case <-callT.C:
 			e.pollCalls()
+			next := e.pollCallInterval
+			if e.hasLiveCalls() {
+				next = e.pollLiveCallInterval
+			}
+			callT.Reset(next)
 		}
 	}
 }

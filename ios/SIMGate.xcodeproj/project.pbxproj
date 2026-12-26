@@ -10,6 +10,7 @@
 		6EE291E6F671AF5AFE81DFA4 /* APIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B37EC5AB78606DA7B9B621D5 /* APIClient.swift */; };
 		C42B122F4C5426FC64DC48E1 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C1D699F13F170C719B14A1EE /* AppModel.swift */; };
 		A46C076A4CF2174AD3149E60 /* CallAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 300AB56C2EFFBBC0BE783DB1 /* CallAudio.swift */; };
+		A1B2C3D4E5F60718293A4B5C /* CallKitBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5D /* CallKitBridge.swift */; };
 		7FCA99F642FA2B3B5E5281AC /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = C22586ABB49CABC9DB8DB398 /* Models.swift */; };
 		E86ABE2E96B36E345ECE64B8 /* Ringer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E803A57070A82BCC66C90318 /* Ringer.swift */; };
 		9DB1D183442E885A8A018B93 /* SIMGateApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1C87B88E9F6E8435E36283 /* SIMGateApp.swift */; };
@@ -28,6 +29,7 @@
 		B37EC5AB78606DA7B9B621D5 /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIClient.swift; sourceTree = "<group>"; };
 		C1D699F13F170C719B14A1EE /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
 		300AB56C2EFFBBC0BE783DB1 /* CallAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallAudio.swift; sourceTree = "<group>"; };
+		A1B2C3D4E5F60718293A4B5D /* CallKitBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallKitBridge.swift; sourceTree = "<group>"; };
 		C22586ABB49CABC9DB8DB398 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		E803A57070A82BCC66C90318 /* Ringer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ringer.swift; sourceTree = "<group>"; };
 		AA1C87B88E9F6E8435E36283 /* SIMGateApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SIMGateApp.swift; sourceTree = "<group>"; };
@@ -77,6 +79,7 @@
 				B37EC5AB78606DA7B9B621D5 /* APIClient.swift */,
 				C1D699F13F170C719B14A1EE /* AppModel.swift */,
 				300AB56C2EFFBBC0BE783DB1 /* CallAudio.swift */,
+				A1B2C3D4E5F60718293A4B5D /* CallKitBridge.swift */,
 				C22586ABB49CABC9DB8DB398 /* Models.swift */,
 				E803A57070A82BCC66C90318 /* Ringer.swift */,
 				AA1C87B88E9F6E8435E36283 /* SIMGateApp.swift */,
@@ -175,6 +178,7 @@
 				6EE291E6F671AF5AFE81DFA4 /* APIClient.swift in Sources */,
 				C42B122F4C5426FC64DC48E1 /* AppModel.swift in Sources */,
 				A46C076A4CF2174AD3149E60 /* CallAudio.swift in Sources */,
+				A1B2C3D4E5F60718293A4B5C /* CallKitBridge.swift in Sources */,
 				7FCA99F642FA2B3B5E5281AC /* Models.swift in Sources */,
 				E86ABE2E96B36E345ECE64B8 /* Ringer.swift in Sources */,
 				9DB1D183442E885A8A018B93 /* SIMGateApp.swift in Sources */,

@@ -221,7 +221,7 @@ type e5Audio struct {
 func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error) {
 	// Wait briefly for the vendor voice scene: the call may have just turned
 	// active and e5-voice-native applies the DSP profile at that moment.
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if st, err := readE5VoiceState(); err == nil && st.Active {
 			break
@@ -232,7 +232,7 @@ func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		case <-time.After(25 * time.Millisecond):
 		}
 	}
 	a := &e5Audio{saved: map[string]string{}, closed: make(chan struct{}), scratch: make([]byte, 4096)}
@@ -248,11 +248,22 @@ func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 func (a *e5Audio) start() error {
 	a.voiceMu.Lock()
 	defer a.voiceMu.Unlock()
+	// Read the five mixer controls concurrently: each amixer call is a fresh
+	// process and five serial spawns would delay the first PCM frame.
+	var wg sync.WaitGroup
+	var savedMu sync.Mutex
 	for _, name := range e5SavedControls {
-		if v, err := amixerGet(name); err == nil {
-			a.saved[name] = v
-		}
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			if v, err := amixerGet(name); err == nil {
+				savedMu.Lock()
+				a.saved[name] = v
+				savedMu.Unlock()
+			}
+		}(name)
 	}
+	wg.Wait()
 	// Enabling uplink injection changes the modem's uplink source; enabling
 	// capture exposes the downlink. Both are restored on Close.
 	if err := amixerSet(e5SwitchCapC, "on"); err != nil {
@@ -263,10 +274,21 @@ func (a *e5Audio) start() error {
 		a.restoreLocked()
 		return fmt.Errorf("%w: %v", ErrNoAudio, err)
 	}
-	// Mute the device's own output: the far end is heard on the phone.
-	_ = amixerSet(e5MuteSpeaker, "on")
-	_ = amixerSet(e5MuteEarpiece, "on")
-	_ = amixerSet(e5MuteADCGain, "0,0")
+	// Mute the device's own output: the far end is heard on the phone. The
+	// three controls are independent, so set them in parallel.
+	mutes := []struct{ name, value string }{
+		{e5MuteSpeaker, "on"},
+		{e5MuteEarpiece, "on"},
+		{e5MuteADCGain, "0,0"},
+	}
+	for _, m := range mutes {
+		wg.Add(1)
+		go func(name, value string) {
+			defer wg.Done()
+			_ = amixerSet(name, value)
+		}(m.name, m.value)
+	}
+	wg.Wait()
 	return a.spawnLocked()
 }
 

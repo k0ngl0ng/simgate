@@ -1,0 +1,207 @@
+import Foundation
+import CallKit
+import AVFoundation
+
+/// Bridges SIMGate incoming calls to the system CallKit UI.
+///
+/// A plain local notification can only show a banner; the full-screen
+/// incoming-call screen (lock screen / background, with the system ringtone)
+/// requires reporting the call to CallKit via `reportNewIncomingCall`.
+/// There is no APNs VoIP push in a LAN-only setup: this works while the app
+/// is still alive in the background (kept by the audio keep-alive), and is
+/// used only for calls arriving while the app is not in the foreground. In
+/// the foreground the app's own full-screen incoming screen stays in charge.
+final class CallKitBridge: NSObject, CXProviderDelegate {
+    static let shared = CallKitBridge()
+
+    /// Called when the user answers from the system call UI.
+    var onAnswer: ((String) -> Void)?
+    /// Called when the user ends/declines from the system call UI.
+    var onEnd: ((String) -> Void)?
+    /// Reporting failed (e.g. CallKit unavailable): fall back to notifications.
+    var onReportFailed: ((String) -> Void)?
+
+    private let provider: CXProvider
+    private let lock = NSLock()
+    private var reportedUUIDs: [String: UUID] = [:]   // callID -> CallKit UUID
+    private var callIDByUUID: [UUID: String] = [:]
+    private var connectedUUIDs: Set<UUID> = []
+    private var audioActive = false
+
+    private override init() {
+        let cfg = CXProviderConfiguration(localizedName: "SIMGate")
+        cfg.supportsVideo = false
+        cfg.maximumCallGroups = 1
+        cfg.maximumCallsPerCallGroup = 1
+        cfg.supportedHandleTypes = [.phoneNumber]
+        cfg.includesCallsInRecents = false
+        provider = CXProvider(configuration: cfg)
+        super.init()
+        provider.setDelegate(self, queue: .main)
+    }
+
+    // MARK: - Reporting
+
+    /// Report an incoming call to the system. Returns true when the request
+    /// was accepted; an asynchronous refusal arrives via `onReportFailed`.
+    @discardableResult
+    func reportIncoming(callID: String, number: String) -> Bool {
+        lock.lock()
+        if reportedUUIDs[callID] != nil {
+            lock.unlock()
+            return true
+        }
+        let uuid = UUID()
+        reportedUUIDs[callID] = uuid
+        callIDByUUID[uuid] = callID
+        lock.unlock()
+
+        let update = CXCallUpdate()
+        update.remoteHandle = CXHandle(type: .phoneNumber, value: number.isEmpty ? "未知号码" : number)
+        update.localizedCallerName = "SIMGate"
+        update.hasVideo = false
+        update.supportsHolding = false
+        update.supportsGrouping = false
+        update.supportsUngrouping = false
+        update.supportsDTMF = false
+        provider.reportNewIncomingCall(with: uuid, update: update) { [weak self] error in
+            guard let self, error != nil else { return }
+            self.lock.lock()
+            self.reportedUUIDs[callID] = nil
+            self.callIDByUUID[uuid] = nil
+            self.lock.unlock()
+            DispatchQueue.main.async { self.onReportFailed?(callID) }
+        }
+        return true
+    }
+
+    /// Mark a reported call connected (user answered, in-app or in CallKit).
+    func markConnected(callID: String) {
+        lock.lock()
+        guard let uuid = reportedUUIDs[callID], !connectedUUIDs.contains(uuid) else {
+            lock.unlock()
+            return
+        }
+        connectedUUIDs.insert(uuid)
+        lock.unlock()
+        provider.reportCall(with: uuid, connectedAt: Date())
+    }
+
+    /// Remove a call from the system call UI (ended, missed, declined).
+    func endCall(callID: String, reason: CXCallEndedReason = .remoteEnded) {
+        lock.lock()
+        guard let uuid = reportedUUIDs.removeValue(forKey: callID) else {
+            lock.unlock()
+            return
+        }
+        callIDByUUID[uuid] = nil
+        connectedUUIDs.remove(uuid)
+        lock.unlock()
+        provider.reportCall(with: uuid, endedAt: nil, reason: reason)
+    }
+
+    func isManaging(callID: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return reportedUUIDs[callID] != nil
+    }
+
+    /// CallKit activates the audio session after the user answers; wait for
+    /// that before starting AVAudioEngine instead of calling setActive(true)
+    /// ourselves (which would fight CallKit for the session).
+    func waitForAudioSessionActivation(timeout: TimeInterval = 2.5) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if isAudioSessionActive() { return true }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return isAudioSessionActive()
+    }
+
+    private func isAudioSessionActive() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return audioActive
+    }
+
+    private func callID(for uuid: UUID) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return callIDByUUID[uuid]
+    }
+
+    private func forget(uuid: UUID) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        let id = callIDByUUID.removeValue(forKey: uuid)
+        if let id { reportedUUIDs[id] = nil }
+        connectedUUIDs.remove(uuid)
+        return id
+    }
+
+    // MARK: - CXProviderDelegate
+
+    func providerDidReset(_ provider: CXProvider) {
+        lock.lock()
+        let ids = Array(reportedUUIDs.keys)
+        reportedUUIDs.removeAll()
+        callIDByUUID.removeAll()
+        connectedUUIDs.removeAll()
+        audioActive = false
+        lock.unlock()
+        for id in ids {
+            DispatchQueue.main.async { [weak self] in self?.onEnd?(id) }
+        }
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
+        let id = callID(for: action.callUUID)
+        action.fulfill()
+        if let id {
+            DispatchQueue.main.async { [weak self] in self?.onAnswer?(id) }
+        }
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+        let id = forget(uuid: action.callUUID)
+        action.fulfill()
+        if let id {
+            DispatchQueue.main.async { [weak self] in self?.onEnd?(id) }
+        }
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXSetHeldCallAction) {
+        action.fulfill()
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+        action.fulfill()
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXSetGroupCallAction) {
+        action.fulfill()
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXPlayDTMFCallAction) {
+        action.fulfill()
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        action.fulfill()
+    }
+
+    func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        // CallKit owns activation here: only configure the category/mode
+        // (never setActive) and let CallAudio start its engine on this session.
+        try? audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+        lock.lock()
+        audioActive = true
+        lock.unlock()
+    }
+
+    func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+        lock.lock()
+        audioActive = false
+        lock.unlock()
+    }
+}
