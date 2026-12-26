@@ -124,7 +124,7 @@ struct CallScreen: View {
                 .font(.system(size: 14, weight: .medium))
                 .foregroundColor(.white.opacity(0.65))
                 .padding(.top, 18)
-            Text(call.number)
+            Text(model.displayName(for: call.number))
                 .font(.system(size: 34, weight: .semibold))
                 .foregroundColor(.white)
                 .minimumScaleFactor(0.5)
@@ -162,7 +162,7 @@ struct CallScreen: View {
                     .padding(.bottom, 14)
             }
 
-            Text(call.number)
+            Text(model.displayName(for: call.number))
                 .font(.system(size: 34, weight: .semibold))
                 .foregroundColor(.white)
                 .minimumScaleFactor(0.5)

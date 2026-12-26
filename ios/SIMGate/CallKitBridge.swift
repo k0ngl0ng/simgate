@@ -45,7 +45,7 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     /// Report an incoming call to the system. Returns true when the request
     /// was accepted; an asynchronous refusal arrives via `onReportFailed`.
     @discardableResult
-    func reportIncoming(callID: String, number: String) -> Bool {
+    func reportIncoming(callID: String, number: String, callerName: String? = nil) -> Bool {
         lock.lock()
         if reportedUUIDs[callID] != nil {
             lock.unlock()
@@ -58,7 +58,7 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
 
         let update = CXCallUpdate()
         update.remoteHandle = CXHandle(type: .phoneNumber, value: number.isEmpty ? "未知号码" : number)
-        update.localizedCallerName = "SIMGate"
+        update.localizedCallerName = (callerName?.isEmpty == false) ? callerName : "SIMGate"
         update.hasVideo = false
         update.supportsHolding = false
         update.supportsGrouping = false

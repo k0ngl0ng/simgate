@@ -20,6 +20,9 @@ struct RootView: View {
             CallScreen()
                 .environmentObject(model)
         }
+        .onOpenURL { url in
+            model.handleOpenURL(url)
+        }
         .alert("提示", isPresented: Binding(
             get: { model.lastError != nil },
             set: { if !$0 { model.lastError = nil } }
@@ -32,16 +35,25 @@ struct RootView: View {
 }
 
 struct MainTabView: View {
+    @EnvironmentObject var model: AppModel
+
     var body: some View {
-        TabView {
+        TabView(selection: $model.selectedTab) {
             RecentsView()
                 .tabItem { Label("最近通话", systemImage: "clock") }
+                .tag(AppTab.recents)
             KeypadView()
                 .tabItem { Label("拨号键盘", systemImage: "circle.grid.3x3.fill") }
+                .tag(AppTab.keypad)
+            ContactsView()
+                .tabItem { Label("联系人", systemImage: "person.crop.circle") }
+                .tag(AppTab.contacts)
             MessagesView()
                 .tabItem { Label("信息", systemImage: "message.fill") }
+                .tag(AppTab.messages)
             SettingsView()
                 .tabItem { Label("设置", systemImage: "gear") }
+                .tag(AppTab.settings)
         }
     }
 }

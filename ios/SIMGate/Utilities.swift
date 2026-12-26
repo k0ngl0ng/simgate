@@ -80,14 +80,25 @@ final class Notifier {
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
 
-    func notifySMS(_ sms: SMS) {
+    func notifySMS(_ sms: SMS, name: String? = nil) {
         guard sms.dir == "in" else { return }
         let preview = sms.text.count > 120 ? String(sms.text.prefix(120)) + "…" : sms.text
-        post(id: "sms-\(sms.id)", title: "信息 · \(sms.peer)", body: preview)
+        let who: String
+        if let name, !name.isEmpty { who = name } else { who = sms.peer }
+        post(id: "sms-\(sms.id)", title: "信息 · \(who)", body: preview)
     }
 
-    func notifyMissedCall(number: String) {
-        post(id: "missed-\(UUID().uuidString)", title: "未接来电", body: number)
+    func notifyMissedCall(number: String, callerName: String? = nil) {
+        post(id: "missed-\(UUID().uuidString)", title: "未接来电", body: Self.callerBody(number: number, callerName: callerName))
+    }
+
+    /// "张三 · 138…" when the caller is in Contacts, otherwise just the number.
+    private static func callerBody(number: String, callerName: String?) -> String {
+        let num = number.isEmpty ? "未显示号码" : number
+        if let name = callerName, !name.isEmpty, name != number {
+            return "\(name) · \(num)"
+        }
+        return num
     }
 
     // MARK: - Incoming call alerts
@@ -97,8 +108,8 @@ final class Notifier {
     /// even if iOS suspends the app right after the ring event arrived.
     private static let incomingDelays: [Double] = [0.1, 6.0, 12.0, 18.0]
 
-    func notifyIncomingCall(callID: String, number: String) {
-        let body = number.isEmpty ? "未显示号码" : number
+    func notifyIncomingCall(callID: String, number: String, callerName: String? = nil) {
+        let body = Self.callerBody(number: number, callerName: callerName)
         for (idx, delay) in Self.incomingDelays.enumerated() {
             let content = UNMutableNotificationContent()
             content.title = "来电"

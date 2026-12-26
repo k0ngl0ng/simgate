@@ -23,7 +23,35 @@
 		D51D4A33444CEB2B0FE6D99C /* RecentsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4141B098E165C1EF059F2222 /* RecentsView.swift */; };
 		0366047E1EAD5CC5EA2D8838 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8A190201E6D76FCFD340ACF /* SettingsView.swift */; };
 		51EEB38EB1D290F7AEDDF660 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 2F301B82F7840B0ACF30666A /* Assets.xcassets */; };
+		C0A7AC7000000000000000B1 /* ContactsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A7AC7000000000000000A1 /* ContactsStore.swift */; };
+		C0A7AC7000000000000000B2 /* ContactsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A7AC7000000000000000A2 /* ContactsView.swift */; };
+		C0A7AC7000000000000000B3 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A7AC7000000000000000A3 /* ShareViewController.swift */; };
+		C0A7AC7000000000000000B4 /* SIMGateShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C0A7AC7000000000000000D1 /* SIMGateShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		C0A7AC7000000000000000E7 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 46F86FAA6BBF9AC94A7E4595 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C0A7AC7000000000000000E1;
+			remoteInfo = SIMGateShare;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		C0A7AC7000000000000000E5 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				C0A7AC7000000000000000B4 /* SIMGateShare.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		B37EC5AB78606DA7B9B621D5 /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIClient.swift; sourceTree = "<group>"; };
@@ -43,11 +71,23 @@
 		D8A190201E6D76FCFD340ACF /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		2F301B82F7840B0ACF30666A /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B4CAC437E7E2104857297443 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		C0A7AC7000000000000000A1 /* ContactsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContactsStore.swift; sourceTree = "<group>"; };
+		C0A7AC7000000000000000A2 /* ContactsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContactsView.swift; sourceTree = "<group>"; };
+		C0A7AC7000000000000000A3 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
+		C0A7AC7000000000000000A4 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		C0A7AC7000000000000000D1 /* SIMGateShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = SIMGateShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		F5BF48AA40CAD7891EB709FC /* SIMGate.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SIMGate.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		7CC421A1DDB28E78FC2224AF /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0A7AC7000000000000000E3 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -61,6 +101,7 @@
 			isa = PBXGroup;
 			children = (
 				82CF2A43A7100F086D7FCFDD /* SIMGate */,
+				C0A7AC7000000000000000C1 /* SIMGateShare */,
 				547D009064F7C3F13BEF3460 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -69,8 +110,18 @@
 			isa = PBXGroup;
 			children = (
 				F5BF48AA40CAD7891EB709FC /* SIMGate.app */,
+				C0A7AC7000000000000000D1 /* SIMGateShare.appex */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		C0A7AC7000000000000000C1 /* SIMGateShare */ = {
+			isa = PBXGroup;
+			children = (
+				C0A7AC7000000000000000A3 /* ShareViewController.swift */,
+				C0A7AC7000000000000000A4 /* Info.plist */,
+			);
+			path = SIMGateShare;
 			sourceTree = "<group>";
 		};
 		82CF2A43A7100F086D7FCFDD /* SIMGate */ = {
@@ -80,6 +131,7 @@
 				C1D699F13F170C719B14A1EE /* AppModel.swift */,
 				300AB56C2EFFBBC0BE783DB1 /* CallAudio.swift */,
 				A1B2C3D4E5F60718293A4B5D /* CallKitBridge.swift */,
+				C0A7AC7000000000000000A1 /* ContactsStore.swift */,
 				C22586ABB49CABC9DB8DB398 /* Models.swift */,
 				E803A57070A82BCC66C90318 /* Ringer.swift */,
 				AA1C87B88E9F6E8435E36283 /* SIMGateApp.swift */,
@@ -95,6 +147,7 @@
 			isa = PBXGroup;
 			children = (
 				2A5EE023023BDD199599A251 /* CallScreen.swift */,
+				C0A7AC7000000000000000A2 /* ContactsView.swift */,
 				03CAADA838F7A4BA63C14F63 /* KeypadView.swift */,
 				5B2190A0983EF57B01B7372C /* MainTabView.swift */,
 				7338CF874D52F16E5EDAAADB /* MessagesView.swift */,
@@ -115,15 +168,34 @@
 				303CCE6304B962FDAF287552 /* Sources */,
 				7CC421A1DDB28E78FC2224AF /* Frameworks */,
 				F964B4AC93F8CB0399137DF2 /* Resources */,
+				C0A7AC7000000000000000E5 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				C0A7AC7000000000000000E6 /* PBXTargetDependency */,
 			);
 			name = SIMGate;
 			productName = SIMGate;
 			productReference = F5BF48AA40CAD7891EB709FC /* SIMGate.app */;
 			productType = "com.apple.product-type.application";
+		};
+		C0A7AC7000000000000000E1 /* SIMGateShare */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C0A7AC7000000000000000E8 /* Build configuration list for PBXNativeTarget "SIMGateShare" */;
+			buildPhases = (
+				C0A7AC7000000000000000E2 /* Sources */,
+				C0A7AC7000000000000000E3 /* Frameworks */,
+				C0A7AC7000000000000000E4 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = SIMGateShare;
+			productName = SIMGateShare;
+			productReference = C0A7AC7000000000000000D1 /* SIMGateShare.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -136,6 +208,9 @@
 				LastUpgradeCheck = 1500;
 				TargetAttributes = {
 					42AEFBAE01D2DFD981F7DA7D = {
+						CreatedOnToolsVersion = 15.4;
+					};
+					C0A7AC7000000000000000E1 = {
 						CreatedOnToolsVersion = 15.4;
 					};
 				};
@@ -155,6 +230,7 @@
 			projectRoot = "";
 			targets = (
 				42AEFBAE01D2DFD981F7DA7D /* SIMGate */,
+				C0A7AC7000000000000000E1 /* SIMGateShare */,
 			);
 		};
 /* End PBXProject section */
@@ -165,6 +241,13 @@
 			buildActionMask = 2147483647;
 			files = (
 				51EEB38EB1D290F7AEDDF660 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0A7AC7000000000000000E4 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -190,10 +273,28 @@
 				D0D6323C1F9F308B51A418E1 /* PairView.swift in Sources */,
 				D51D4A33444CEB2B0FE6D99C /* RecentsView.swift in Sources */,
 				0366047E1EAD5CC5EA2D8838 /* SettingsView.swift in Sources */,
+				C0A7AC7000000000000000B1 /* ContactsStore.swift in Sources */,
+				C0A7AC7000000000000000B2 /* ContactsView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0A7AC7000000000000000E2 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C0A7AC7000000000000000B3 /* ShareViewController.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		C0A7AC7000000000000000E6 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C0A7AC7000000000000000E1 /* SIMGateShare */;
+			targetProxy = C0A7AC7000000000000000E7 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		DCFB30EAE59D6917CE906371 /* Debug */ = {
@@ -268,7 +369,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.6.0;
+				MARKETING_VERSION = 0.7.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.simgate.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -296,9 +397,63 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.6.0;
+				MARKETING_VERSION = 0.7.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.simgate.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_STRICT_CONCURRENCY = minimal;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		C0A7AC7000000000000000E9 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 3;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = SIMGateShare/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.7.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.simgate.app.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_STRICT_CONCURRENCY = minimal;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		C0A7AC7000000000000000EA /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 3;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = SIMGateShare/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.7.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.simgate.app.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_STRICT_CONCURRENCY = minimal;
@@ -324,6 +479,15 @@
 			buildConfigurations = (
 				ADF9B2668011E455D3D7F21A /* Debug */,
 				BA0348D54C7CF6D7F19BE835 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C0A7AC7000000000000000E8 /* Build configuration list for PBXNativeTarget "SIMGateShare" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C0A7AC7000000000000000E9 /* Debug */,
+				C0A7AC7000000000000000EA /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

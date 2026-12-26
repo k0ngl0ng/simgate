@@ -3,7 +3,7 @@ import UIKit
 
 struct MessagesView: View {
     @EnvironmentObject var model: AppModel
-    @State private var path: [String] = []
+    @State private var path: [ConversationRoute] = []
     @State private var showCompose = false
 
     var body: some View {
@@ -20,8 +20,8 @@ struct MessagesView: View {
                     ScrollView {
                         LazyVStack(spacing: 0) {
                             ForEach(model.smsThreads) { thread in
-                                NavigationLink(value: thread.peer) {
-                                    ThreadRow(thread: thread)
+                                NavigationLink(value: ConversationRoute(peer: thread.peer)) {
+                                    ThreadRow(thread: thread, title: model.displayName(for: thread.peer))
                                 }
                                 .buttonStyle(.plain)
                                 Divider().padding(.leading, 74)
@@ -32,8 +32,8 @@ struct MessagesView: View {
             }
             .background(Color(uiColor: .systemBackground))
             .navigationTitle("信息")
-            .navigationDestination(for: String.self) { peer in
-                ConversationView(peer: peer)
+            .navigationDestination(for: ConversationRoute.self) { route in
+                ConversationView(peer: route.peer, autoFocus: route.autoFocus, initialDraft: route.draft)
             }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
@@ -50,18 +50,33 @@ struct MessagesView: View {
                     onStart: { peer in
                         showCompose = false
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            path.append(peer)
+                            path.append(ConversationRoute(peer: peer))
                         }
                     },
                     onCancel: { showCompose = false }
                 )
             }
+            .onAppear { consumePending() }
+            .onChange(of: model.pendingSMS) { _ in consumePending() }
+        }
+    }
+
+    /// A contact card or `simgate://sms` link asked to open a conversation:
+    /// jump straight into it (keyboard focused) and clear the request.
+    private func consumePending() {
+        guard let pending = model.pendingSMS else { return }
+        model.pendingSMS = nil
+        showCompose = false
+        let route = ConversationRoute(peer: pending.to, autoFocus: true, draft: pending.body ?? "")
+        DispatchQueue.main.async {
+            path = [route]
         }
     }
 }
 
 struct ThreadRow: View {
     let thread: SMSThread
+    var title: String? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -77,7 +92,7 @@ struct ThreadRow: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(thread.peer)
+                    Text(title ?? thread.peer)
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundColor(.primary)
                         .lineLimit(1)
@@ -117,6 +132,8 @@ struct ThreadRow: View {
 struct ConversationView: View {
     @EnvironmentObject var model: AppModel
     let peer: String
+    var autoFocus: Bool = false
+    var initialDraft: String = ""
 
     @State private var draft = ""
     @State private var sending = false
@@ -158,8 +175,16 @@ struct ConversationView: View {
             }
             .background(Color(uiColor: .systemBackground))
             .onAppear {
+                if !initialDraft.isEmpty && draft.isEmpty {
+                    draft = initialDraft
+                }
                 DispatchQueue.main.async {
                     proxy.scrollTo("bottom", anchor: .bottom)
+                }
+                if autoFocus {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        inputFocused = true
+                    }
                 }
             }
             .onChange(of: messages.count) { _ in
@@ -176,7 +201,7 @@ struct ConversationView: View {
             }
         }
         .safeAreaInset(edge: .bottom) { inputBar }
-        .navigationTitle(peer)
+        .navigationTitle(model.displayName(for: peer))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {

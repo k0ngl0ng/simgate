@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import AVFoundation
 import UIKit
+import Contacts
 
 enum ConnectionState: Equatable {
     case connecting
@@ -59,6 +60,15 @@ final class AppModel: ObservableObject {
     @Published var useSystemCallUI = true
     /// Currently applied alternate app icon name (nil = default AppIcon).
     @Published var appIconName: String?
+    /// System contacts (read-only snapshot; empty until access is granted).
+    @Published var contacts: [ContactItem] = []
+    @Published var contactsAuthorized = false
+    @Published var contactsDenied = false
+    @Published var contactsLoading = false
+    /// Selected bottom tab, and a pending "open conversation" request coming
+    /// from a contact card or the `simgate://sms` deep link.
+    @Published var selectedTab: AppTab = .recents
+    @Published var pendingSMS: PendingSMS?
 
     let callAudio = CallAudio()
     private let ringer = Ringer()
@@ -86,6 +96,10 @@ final class AppModel: ObservableObject {
 
     private var isAppActive = true
     private var booted = false
+
+    // Contacts bookkeeping
+    private var contactNames: [String: String] = [:]
+    private var contactsFetched = false
 
     private let historyKey = "simgate.history"
     private let keepAliveKey = "simgate.keepAlive"
@@ -161,8 +175,102 @@ final class AppModel: ObservableObject {
         booted = true
         _ = api
         startLoops()
+        await refreshContacts()
         await refreshAll()
         if keepAliveEnabled { keepAlive.start() }
+    }
+
+    // MARK: - System contacts
+
+    /// Load the system address book if access was already granted. With
+    /// `prompt: true` (Contacts tab / Settings button) the system permission
+    /// alert is requested when the status is still "not determined".
+    func refreshContacts(prompt: Bool = false, force: Bool = false) async {
+        var status = CNContactStore.authorizationStatus(for: .contacts)
+        if !Self.contactsUsable(status), prompt, status == .notDetermined {
+            _ = await ContactsStore.requestAccess()
+            status = CNContactStore.authorizationStatus(for: .contacts)
+        }
+        let ok = Self.contactsUsable(status)
+        contactsAuthorized = ok
+        contactsDenied = (status == .denied || status == .restricted)
+        guard ok else {
+            contacts = []
+            contactNames = [:]
+            contactsFetched = false
+            contactsLoading = false
+            return
+        }
+        if contactsLoading || (contactsFetched && !force) { return }
+        contactsLoading = true
+        let loaded = await Task.detached(priority: .utility) { ContactsStore.load() }.value
+        contacts = loaded.contacts
+        contactNames = loaded.names
+        contactsFetched = true
+        contactsLoading = false
+    }
+
+    nonisolated private static func contactsUsable(_ status: CNAuthorizationStatus) -> Bool {
+        // `.authorized` or iOS 18's "limited" access (raw value 4, where the
+        // user picked a subset of contacts to share).
+        status == .authorized || status.rawValue == 4
+    }
+
+    /// Contact name for a phone number, or nil when the address book has no
+    /// match (or access has not been granted).
+    func contactName(for number: String) -> String? {
+        let trimmed = number.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        for alias in ContactsStore.aliases(trimmed) {
+            if let name = contactNames[alias] { return name }
+        }
+        return nil
+    }
+
+    /// Contact name when known, otherwise the number itself.
+    func displayName(for number: String) -> String {
+        let trimmed = number.trimmingCharacters(in: .whitespacesAndNewlines)
+        return contactName(for: trimmed) ?? trimmed
+    }
+
+    // MARK: - Deep links / cross-tab navigation
+
+    /// Open the conversation with `peer` (from a contact card, or an external
+    /// `simgate://sms?to=...` link) and switch to the Messages tab.
+    func openSMS(to peer: String, body: String? = nil) {
+        let p = peer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty else { return }
+        pendingSMS = PendingSMS(to: p, body: body)
+        selectedTab = .messages
+    }
+
+    /// Handle `simgate://` URLs from the Share extension / Shortcuts / other apps:
+    ///   simgate://call?number=13800138000
+    ///   simgate://sms?to=13800138000[&body=...]
+    func handleOpenURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "simgate",
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+        let items = comps.queryItems ?? []
+        func value(_ names: String...) -> String? {
+            for name in names {
+                let raw = items.first(where: { $0.name == name })?.value ?? ""
+                let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !v.isEmpty { return v }
+            }
+            return nil
+        }
+        switch (comps.host ?? "").lowercased() {
+        case "call":
+            if let number = value("number", "to") {
+                dial(number)
+            }
+        case "sms":
+            if let to = value("to", "number") {
+                openSMS(to: to, body: value("body"))
+            }
+        default:
+            break
+        }
     }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
@@ -328,7 +436,7 @@ final class AppModel: ObservableObject {
         sms.append(m)
         sms.sort { $0.date > $1.date }
         if m.dir == "in" {
-            Notifier.shared.notifySMS(m)
+            Notifier.shared.notifySMS(m, name: displayName(for: m.peer))
         }
     }
 
@@ -471,7 +579,9 @@ final class AppModel: ObservableObject {
     /// when CallKit cannot take the call.
     private func presentSystemIncoming(_ call: Call) {
         if useSystemCallUI,
-           CallKitBridge.shared.reportIncoming(callID: call.id, number: call.number) {
+           CallKitBridge.shared.reportIncoming(callID: call.id,
+                                               number: call.number,
+                                               callerName: contactName(for: call.number)) {
             ringer.stop()
             Notifier.shared.cancelIncomingCall(call.id)
         } else {
@@ -485,7 +595,9 @@ final class AppModel: ObservableObject {
 
     private func presentLocalIncoming(_ call: Call) {
         ringer.start()
-        Notifier.shared.notifyIncomingCall(callID: call.id, number: call.number)
+        Notifier.shared.notifyIncomingCall(callID: call.id,
+                                           number: call.number,
+                                           callerName: contactName(for: call.number))
     }
 
     /// CallKit refused the report asynchronously: fall back to the local
@@ -539,7 +651,8 @@ final class AppModel: ObservableObject {
         saveHistory()
 
         if outcome == "missed" && meta.dir == "in" && !isAppActive {
-            Notifier.shared.notifyMissedCall(number: meta.number)
+            Notifier.shared.notifyMissedCall(number: meta.number,
+                                             callerName: contactName(for: meta.number))
         }
         callInfoMap[call.id] = nil
         connectedForCall[call.id] = nil

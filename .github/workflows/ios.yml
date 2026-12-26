@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - 'ios/SIMGate/**'
+      - 'ios/SIMGateShare/**'
       - 'ios/SIMGate.xcodeproj/**'
       - '.github/workflows/ios.yml'
 
@@ -38,6 +39,8 @@ jobs:
         run: |
           cd ios
           plutil -p build/Release-iphoneos/SIMGate.app/Info.plist | grep -E "CFBundleShortVersionString|CFBundleVersion"
+          ls -la build/Release-iphoneos/SIMGate.app/PlugIns/
+          plutil -p build/Release-iphoneos/SIMGate.app/PlugIns/SIMGateShare.appex/Info.plist | grep -E "CFBundleShortVersionString|CFBundleVersion|NSExtensionPointIdentifier"
 
       - name: Package unsigned IPA
         run: |

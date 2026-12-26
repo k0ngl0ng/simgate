@@ -19,7 +19,7 @@ struct RecentsView: View {
                             Button {
                                 model.dial(entry.number)
                             } label: {
-                                HistoryRow(entry: entry)
+                                HistoryRow(entry: entry, contactName: model.contactName(for: entry.number))
                             }
                             .buttonStyle(.plain)
                         }
@@ -40,6 +40,7 @@ struct RecentsView: View {
 
 struct HistoryRow: View {
     let entry: HistoryEntry
+    var contactName: String? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -48,7 +49,7 @@ struct HistoryRow: View {
                 .foregroundColor(iconColor)
                 .frame(width: 22)
             VStack(alignment: .leading, spacing: 3) {
-                Text(entry.number.isEmpty ? "未知号码" : entry.number)
+                Text(titleText)
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundColor(entry.outcome == "missed" ? Color.red : Color.primary)
                     .lineLimit(1)
@@ -80,6 +81,11 @@ struct HistoryRow: View {
         return .secondary
     }
 
+    private var titleText: String {
+        if let name = contactName, !name.isEmpty { return name }
+        return entry.number.isEmpty ? "未知号码" : entry.number
+    }
+
     private var detail: String {
         var parts: [String] = []
         switch entry.outcome {
@@ -95,6 +101,9 @@ struct HistoryRow: View {
             break
         }
         parts.append(DateFmt.timeRecents(entry.date))
+        if contactName != nil, !entry.number.isEmpty {
+            parts.append(entry.number)
+        }
         return parts.joined(separator: " · ")
     }
 }

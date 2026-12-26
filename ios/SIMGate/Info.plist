@@ -96,6 +96,19 @@
 	<array>
 		<string>audio</string>
 	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.simgate.app</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>simgate</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSContactsUsageDescription</key>
+	<string>用于在「联系人」页直接选择号码呼叫或发信息，并在通话记录、短信和来电提醒中显示联系人姓名。联系人只在本机读取，不会上传。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>通话时使用麦克风，把你的声音经局域网送到 5G 设备的通话对端。</string>
 	<key>NSLocalNetworkUsageDescription</key>

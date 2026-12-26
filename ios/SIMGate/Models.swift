@@ -128,6 +128,27 @@ struct HistoryEntry: Codable, Identifiable {
     var duration: Int
 }
 
+/// Bottom tab selection (kept in AppModel so deep links / contacts can jump
+/// straight to a tab).
+enum AppTab: Hashable {
+    case recents, keypad, contacts, messages, settings
+}
+
+/// A request from a contact card or an external `simgate://sms?to=` link to
+/// open a conversation; consumed by MessagesView.
+struct PendingSMS: Identifiable, Equatable {
+    let id = UUID()
+    let to: String
+    var body: String? = nil
+}
+
+/// Value pushed onto MessagesView's navigation stack.
+struct ConversationRoute: Hashable {
+    let peer: String
+    var autoFocus: Bool = false
+    var draft: String = ""
+}
+
 // MARK: - Date helpers
 
 enum DateFmt {

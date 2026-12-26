@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import UIKit
 
 struct SettingsView: View {
     @EnvironmentObject var model: AppModel
@@ -86,6 +87,25 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    infoRow("系统联系人", contactsStatusText)
+                    if model.contactsAuthorized {
+                        Button("重新读取系统联系人") {
+                            Task { await model.refreshContacts(force: true) }
+                        }
+                    } else if model.contactsDenied {
+                        Button("前往系统设置开启通讯录权限") { openAppSettings() }
+                    } else {
+                        Button("允许读取系统联系人") {
+                            Task { await model.refreshContacts(prompt: true) }
+                        }
+                    }
+                } header: {
+                    Text("联系人")
+                } footer: {
+                    Text("授权后可在「联系人」标签页直接选号码呼叫或发信息，通话记录、短信、来电界面与提醒会显示联系人姓名。联系人只在本机读取，不会上传。在系统「通讯录」里打开联系人 → 共享联系人 → 选择 SIMGate，也能直接呼叫或发信息。")
+                }
+
+                Section {
                     Toggle("后台来电使用系统界面", isOn: Binding(
                         get: { model.useSystemCallUI },
                         set: { model.setSystemCallUI($0) }
@@ -151,6 +171,19 @@ struct SettingsView: View {
         AppIconOption.all.first(where: { $0.alternateName == model.appIconName })?.title ?? "信号"
     }
 
+    private var contactsStatusText: String {
+        if model.contactsAuthorized {
+            return model.contactsLoading ? "读取中…" : "已读取 \(model.contacts.count) 位"
+        }
+        return model.contactsDenied ? "未授权" : "未开启"
+    }
+
+    private func openAppSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+        }
+    }
+
     private var signalText: String {
         guard let s = model.status?.modem?.signal else { return "—" }
         return "\(s)/5"
@@ -165,7 +198,7 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.0"
     }
 
     private var appBuild: String {
