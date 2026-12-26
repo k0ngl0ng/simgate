@@ -84,7 +84,15 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         }
         connectedUUIDs.insert(uuid)
         lock.unlock()
-        provider.reportCall(with: uuid, connectedAt: Date())
+        // CallKit has no "connectedAt" report call; refresh the call metadata
+        // so the system call UI reflects the now-active call.
+        let update = CXCallUpdate()
+        update.hasVideo = false
+        update.supportsHolding = false
+        update.supportsGrouping = false
+        update.supportsUngrouping = false
+        update.supportsDTMF = false
+        provider.reportCall(with: uuid, updated: update)
     }
 
     /// Remove a call from the system call UI (ended, missed, declined).
