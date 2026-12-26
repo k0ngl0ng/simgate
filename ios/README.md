@@ -91,3 +91,29 @@ ios/
 - 本地 `最近通话` 历史只记录这台手机上的拨打/来电，不同步多设备；设备端 API 没有历史接口。
 - 通话音频是 8 kHz 单声道（与设备端 e5 语音通路一致），不是高清语音。
 - 免费签名 7 天到期需重新侧载。
+
+## 排查：来电不响铃
+
+1. 确认 App 已在 **设置 → 通知 → SIMGate** 允许通知与声音；通知横幅之外，来电还会播放 `.playback` 铃声并振动（静音开关开启也会响）。
+2. 保持「后台保持连接」开启（默认开）。锁屏后 App 靠一个无声循环音频保持运行；如果之前被其它音频/来电打断，会在 5 秒内自动重启。彻底上滑杀掉 App 则无法响铃。
+3. 用另一台手机打设备 SIM 卡号，复现后可在电脑上查看设备诊断日志，确认设备是否发出了 `ringing` 事件、App 当时有没有轮询/SSE：
+
+   ```sh
+   curl -H "Authorization: Bearer <token>" http://192.168.9.1:8080/api/v1/diag | head -c 2000
+   ```
+
+   - 有 `event call.update … dir=in state=ringing`：设备侧正常，问题在 App 是否存活/音频被系统挂起；
+   - 完全没有该事件，且 `calls` 也没有：ModemManager 侧没有发现来电，需查设备 ModemManager；
+   - 事件后没有任何 `status by iPhone` 或 `sse` 连接：App 被挂起或网络断开。
+
+## 设备本机静音
+
+设备自带屏幕/铃声默认会响。SIMGate 部署脚本/手动配置已关闭本机响铃：
+
+```sh
+uci set e5-plugin-phone.settings.ring_sound='0'   # 来电铃声
+uci set e5-notify.sms.sound='0'                    # 短信提示音
+uci commit
+```
+
+（`/etc/config/e5-plugin-phone` 不存在时先 `touch`；也可设置 `e5-audio.main.volume=0` 全局静音。）这样来电只有 iPhone 提醒，声音也只从 iPhone 播放。
