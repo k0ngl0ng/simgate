@@ -9,10 +9,12 @@ final class Ringer {
     private var player: AVAudioPlayer?
     private var vibrateTimer: Timer?
     private(set) var isRinging = false
+    var isPlaying: Bool { player?.isPlaying ?? false }
 
     func start() {
-        guard !isRinging else { return }
-        isRinging = true
+        // Keep ringing if the player is already going; otherwise (re)build it,
+        // e.g. after an audio interruption or when returning to foreground.
+        if isRinging, let p = player, p.isPlaying { return }
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
@@ -22,10 +24,13 @@ final class Ringer {
             p.volume = 1.0
             p.prepareToPlay()
             p.play()
+            player?.stop()
             player = p
         } catch {
             // Even without audio output the vibration below still runs.
         }
+        guard !isRinging else { return }
+        isRinging = true
         AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
         vibrateTimer = Timer.scheduledTimer(withTimeInterval: 1.8, repeats: true) { _ in
             AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
@@ -107,27 +112,57 @@ final class KeepAlive {
     var enabled = false
     private var player: AVAudioPlayer?
     private var paused = false
+    private var watchdog: Timer?
+    private var interruptionObserver: NSObjectProtocol?
 
+    /// Start (or restart) the silent loop and keep checking that iOS has not
+    /// stopped or interrupted it behind our back.
     func start() {
         guard enabled else { return }
-        if player != nil {
-            resume()
-            return
-        }
+        startWatchdog()
+        ensurePlaying()
+    }
+
+    /// Make sure the silent loop is actually playing. No-op while a call is in
+    /// progress (paused) or when the user turned keep-alive off.
+    func ensurePlaying() {
+        guard enabled, !paused else { return }
+        if let p = player, p.isPlaying { return }
+        player?.stop()
+        player = nil
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
             let p = try AVAudioPlayer(data: Ringer.silentWAV())
             p.numberOfLoops = -1
-            p.volume = 0.02
+            p.volume = 0.05
             p.prepareToPlay()
             p.play()
             player = p
-            paused = false
         } catch {
             player = nil
         }
+    }
+
+    private func startWatchdog() {
+        if interruptionObserver == nil {
+            interruptionObserver = NotificationCenter.default.addObserver(
+                forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+            ) { [weak self] note in
+                guard let self, self.enabled, !self.paused else { return }
+                let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
+                if AVAudioSession.InterruptionType(rawValue: raw) == .ended {
+                    self.ensurePlaying()
+                }
+            }
+        }
+        guard watchdog == nil else { return }
+        let t = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            self?.ensurePlaying()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        watchdog = t
     }
 
     func pause() {
@@ -138,23 +173,14 @@ final class KeepAlive {
 
     func resume() {
         guard enabled else { return }
-        guard let p = player else {
-            start()
-            return
-        }
-        guard paused else { return }
-        do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try AVAudioSession.sharedInstance().setActive(true)
-            p.play()
-            paused = false
-        } catch {
-            // ignore; next foreground/background transition retries
-        }
+        paused = false
+        ensurePlaying()
     }
 
     func disable() {
         enabled = false
+        watchdog?.invalidate()
+        watchdog = nil
         player?.stop()
         player = nil
         paused = false

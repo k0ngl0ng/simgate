@@ -66,6 +66,7 @@ final class AppModel: ObservableObject {
     private var historyRecorded: Set<String> = []
     private var declinedIDs: Set<String> = []
     private var ringingCallID: String?
+    private var hangingUpIDs: Set<String> = []
 
     private var isAppActive = true
     private var booted = false
@@ -119,13 +120,17 @@ final class AppModel: ObservableObject {
             isAppActive = true
             guard paired else { return }
             Task { await refreshAll() }
-            if keepAliveEnabled && focusCall == nil && ringingCallID == nil {
-                keepAlive.start()
+            if ringingCallID != nil {
+                ringer.start()          // rebuild if the tone was interrupted
             }
+            keepAlive.start()
         case .background:
             isAppActive = false
-            if keepAliveEnabled && focusCall == nil && ringingCallID == nil {
-                keepAlive.start()
+            keepAlive.start()
+            // If a call is already ringing, leave reminder notifications
+            // behind in case iOS suspends us before the caller gives up.
+            if let id = ringingCallID, let c = calls.first(where: { $0.id == id }) {
+                Notifier.shared.notifyIncomingCall(callID: id, number: c.number)
             }
         default:
             break
@@ -169,7 +174,7 @@ final class AppModel: ObservableObject {
                 if tick % 6 == 0 { await refreshInfo() }
             }
             tick += 1
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
     }
 
@@ -339,13 +344,22 @@ final class AppModel: ObservableObject {
         // Ringtone lifecycle
         if let f = newFocus, f.state == "ringing", f.dir == "in" {
             if ringingCallID != f.id {
+                if let old = ringingCallID {
+                    Notifier.shared.cancelIncomingCall(old)
+                }
                 ringingCallID = f.id
                 keepAlive.pause()
                 ringer.start()
+                if !isAppActive {
+                    Notifier.shared.notifyIncomingCall(callID: f.id, number: f.number)
+                }
+            } else if callScreenPresented, ringer.isRinging, !ringerIsAudible {
+                ringer.start()
             }
-        } else if ringingCallID != nil {
+        } else if let old = ringingCallID {
             ringingCallID = nil
             ringer.stop()
+            Notifier.shared.cancelIncomingCall(old)
             if newFocus == nil || newFocus?.state != "active" {
                 keepAliveResumeIfNeeded()
             }
@@ -360,6 +374,7 @@ final class AppModel: ObservableObject {
     }
 
     private func finishCall(_ call: Call) {
+        Notifier.shared.cancelIncomingCall(call.id)
         guard !historyRecorded.contains(call.id) else { return }
         historyRecorded.insert(call.id)
         let meta = callInfoMap[call.id] ?? call
@@ -466,6 +481,10 @@ final class AppModel: ObservableObject {
         keepAlive.resume()
     }
 
+    private var ringerIsAudible: Bool {
+        ringer.isPlaying
+    }
+
     func toggleMute() {
         callAudio.setMuted(!callAudio.isMuted)
     }
@@ -501,6 +520,7 @@ final class AppModel: ObservableObject {
         if ringingCallID == id {
             ringingCallID = nil
             ringer.stop()
+            Notifier.shared.cancelIncomingCall(id)
         }
         if let idx = calls.firstIndex(where: { $0.id == id }) {
             calls[idx].state = "active"
@@ -511,7 +531,12 @@ final class AppModel: ObservableObject {
             do {
                 try await api.answer(id: id)
             } catch {
-                self.lastError = "接听失败：\(Self.shortError(error))"
+                if Self.isCallGoneError(error) {
+                    // Caller gave up before the answer reached the modem.
+                    self.clearLocalCall(id)
+                } else {
+                    self.lastError = "接听失败：\(Self.shortError(error))"
+                }
             }
         }
     }
@@ -522,20 +547,51 @@ final class AppModel: ObservableObject {
             ringingCallID = nil
             ringer.stop()
         }
+        Notifier.shared.cancelIncomingCall(id)
         calls.removeAll { $0.id == id }
         applyCalls(calls)
         hangup(id)
     }
 
+    /// Hang up a call. Idempotent and optimistic: tapping twice, or hanging up
+    /// a call that already ended on the network, succeeds instead of showing
+    /// an error popup; the call leaves the screen as soon as the request is
+    /// accepted.
     func hangup(_ id: String) {
-        guard let api else { return }
+        guard let api else {
+            clearLocalCall(id)
+            return
+        }
+        guard !hangingUpIDs.contains(id) else { return }
+        hangingUpIDs.insert(id)
         Task {
+            defer { self.hangingUpIDs.remove(id) }
             do {
                 try await api.hangup(id: id)
+                self.clearLocalCall(id)
             } catch {
-                self.lastError = "挂断失败：\(Self.shortError(error))"
+                if Self.isCallGoneError(error) {
+                    self.clearLocalCall(id)
+                } else {
+                    self.lastError = "挂断失败：\(Self.shortError(error))"
+                }
             }
         }
+    }
+
+    /// Remove a call locally and record it in history (used when the call is
+    /// known to be over: hangup succeeded, or the device says it is gone).
+    private func clearLocalCall(_ id: String) {
+        if ringingCallID == id {
+            ringingCallID = nil
+            ringer.stop()
+        }
+        Notifier.shared.cancelIncomingCall(id)
+        if let c = callInfoMap[id] ?? calls.first(where: { $0.id == id }) {
+            finishCall(c)
+        }
+        calls.removeAll { $0.id == id }
+        applyCalls(calls)
     }
 
     // MARK: - Pairing
@@ -606,6 +662,8 @@ final class AppModel: ObservableObject {
         audioTask = nil
         callAudio.stop()
         ringer.stop()
+        if let id = ringingCallID { Notifier.shared.cancelIncomingCall(id) }
+        hangingUpIDs = []
         keepAlive.disable()
         keepAlive.enabled = keepAliveEnabled
 
@@ -690,6 +748,18 @@ final class AppModel: ObservableObject {
         let parts = host.split(separator: ".")
         if parts.count == 4, parts.allSatisfy({ Int(String($0)) != nil }) { return true }
         return false
+    }
+
+    /// True when the device says the call no longer exists: the far end hung
+    /// up first, or a previous hangup/answer request already finished it.
+    /// Such responses are treated as success instead of alerting the user.
+    nonisolated static func isCallGoneError(_ error: Error) -> Bool {
+        if let e = error as? APIError, e.status == 404 { return true }
+        let msg = shortError(error).lowercased()
+        let needles = ["not active", "no such call", "not found", "already ended",
+                       "already been", "terminated", "does not exist", "not exist",
+                       "通话已结束", "已结束", "已挂断"]
+        return needles.contains { msg.contains($0) }
     }
 
     nonisolated static func shortError(_ error: Error) -> String {

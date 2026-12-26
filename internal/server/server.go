@@ -89,6 +89,11 @@ type Server struct {
 	relayMu sync.Mutex
 	relay   string
 
+	// diag keeps the last few hundred event/request log lines in memory so the
+	// app (or ssh) can see whether call.update events and client polls arrive.
+	diagMu sync.Mutex
+	diag   []string
+
 	startedAt time.Time
 }
 
@@ -267,6 +272,32 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/audio/in", s.auth(s.handleAudioIn))
 	s.mux.HandleFunc("GET /api/v1/clients", s.auth(s.handleClients))
 	s.mux.HandleFunc("DELETE /api/v1/clients/{id}", s.auth(s.handleClientDelete))
+	s.mux.HandleFunc("GET /api/v1/diag", s.auth(s.handleDiag))
+}
+
+// diagf appends one timestamped line to the in-memory diagnostic ring.
+func (s *Server) diagf(format string, args ...any) {
+	line := time.Now().Format("15:04:05.000") + " " + fmt.Sprintf(format, args...)
+	s.diagMu.Lock()
+	s.diag = append(s.diag, line)
+	if len(s.diag) > 800 {
+		s.diag = append([]string(nil), s.diag[len(s.diag)-800:]...)
+	}
+	s.diagMu.Unlock()
+}
+
+// handleDiag returns the recent diagnostic lines (events, pairings, polls,
+// call commands). Handy when the iPhone is not alerting: it shows whether the
+// device emitted a ringing event and whether the app was still polling.
+func (s *Server) handleDiag(w http.ResponseWriter, r *http.Request, c *Client) {
+	s.diagMu.Lock()
+	lines := append([]string(nil), s.diag...)
+	s.diagMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"now":   time.Now().Format(time.RFC3339Nano),
+		"count": len(lines),
+		"lines": lines,
+	})
 }
 
 // Handler returns the HTTP handler (embedding, tests).
@@ -391,6 +422,12 @@ func (s *Server) httpsPort() string {
 
 func (s *Server) fanout() {
 	for ev := range s.modem.Events() {
+		switch {
+		case ev.Type == "call.update" && ev.Call != nil:
+			s.diagf("event call.update id=%s num=%s dir=%s state=%s", ev.Call.ID, ev.Call.Number, ev.Call.Dir, ev.Call.State)
+		case ev.Type == "sms.new" && ev.SMS != nil:
+			s.diagf("event sms.new id=%s from=%s", ev.SMS.ID, ev.SMS.Peer)
+		}
 		if ev.Type == "call.update" && ev.Call != nil && ev.Call.State == "ended" {
 			s.closeAudio(ev.Call.ID)
 		}
@@ -533,6 +570,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "保存配对信息失败")
 		return
 	}
+	s.diagf("paired client %s (%s)", c.Name, c.ID)
 	_ = os.Remove(s.cfg.PairFile) // one-shot code
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":     token,
@@ -555,6 +593,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, c *Client)
 	if pc, err := readPairCode(s.cfg.PairFile); err == nil && pc.Code != "" && time.Now().Unix() <= pc.Expires {
 		pairOpen = true
 	}
+	s.diagf("status by %s calls=%d", c.Name, len(calls))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"modem":     st,
 		"calls":     calls,
@@ -619,9 +658,11 @@ func (s *Server) handleDial(w http.ResponseWriter, r *http.Request, c *Client) {
 	}
 	call, err := s.modem.Dial(r.Context(), req.Number)
 	if err != nil {
+		s.diagf("dial %s by %s FAILED: %v", req.Number, c.Name, err)
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.diagf("dial %s by %s -> call %s", req.Number, c.Name, call.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"call": call})
 }
 
@@ -634,9 +675,11 @@ func (s *Server) handleAnswer(w http.ResponseWriter, r *http.Request, c *Client)
 		return
 	}
 	if err := s.modem.Answer(r.Context(), req.ID); err != nil {
+		s.diagf("answer %s by %s FAILED: %v", req.ID, c.Name, err)
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.diagf("answer %s by %s ok", req.ID, c.Name)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -649,10 +692,12 @@ func (s *Server) handleHangup(w http.ResponseWriter, r *http.Request, c *Client)
 		return
 	}
 	if err := s.modem.Hangup(r.Context(), req.ID); err != nil {
+		s.diagf("hangup %s by %s FAILED: %v", req.ID, c.Name, err)
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	s.closeAudio(req.ID)
+	s.diagf("hangup %s by %s ok", req.ID, c.Name)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -707,10 +752,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, c *Client)
 	id := s.subSeq
 	s.subs[id] = ch
 	s.subMu.Unlock()
+	s.diagf("sse open by %s (#%d, subs=%d)", c.Name, id, len(s.subs))
 	defer func() {
 		s.subMu.Lock()
 		delete(s.subs, id)
+		n := len(s.subs)
 		s.subMu.Unlock()
+		s.diagf("sse close by %s (#%d, subs=%d)", c.Name, id, n)
 	}()
 
 	fmt.Fprint(w, "retry: 3000\n\n")

@@ -198,26 +198,18 @@ final class APIClient: @unchecked Sendable {
                         let msg = (try? JSONDecoder().decode(ErrorResponse.self, from: Data()))?.error
                         throw APIError(message: msg ?? "事件流 HTTP \(http.statusCode)", status: http.statusCode)
                     }
-                    var dataLines: [String] = []
+                    // simgated sends one JSON object per `data:` line. Decode
+                    // every data line directly instead of waiting for a blank
+                    // line to end an event: some AsyncLineSequence versions drop
+                    // empty lines, which would otherwise swallow every event.
                     for try await line in bytes.lines {
                         if Task.isCancelled { break }
-                        if line.isEmpty {
-                            if !dataLines.isEmpty {
-                                let payload = dataLines.joined(separator: "\n")
-                                dataLines.removeAll(keepingCapacity: true)
-                                if let d = payload.data(using: .utf8) {
-                                    if let ev = try? JSONDecoder().decode(EventPayload.self, from: d) {
-                                        continuation.yield(ev)
-                                    }
-                                }
-                            }
-                            continue
-                        }
-                        if line.hasPrefix(":") { continue }
-                        if line.hasPrefix("data:") {
-                            var v = String(line.dropFirst(5))
-                            if v.hasPrefix(" ") { v.removeFirst() }
-                            dataLines.append(v)
+                        guard line.hasPrefix("data:") else { continue }
+                        var v = String(line.dropFirst(5))
+                        if v.hasPrefix(" ") { v.removeFirst() }
+                        guard let d = v.data(using: .utf8) else { continue }
+                        if let ev = try? JSONDecoder().decode(EventPayload.self, from: d) {
+                            continuation.yield(ev)
                         }
                     }
                     continuation.finish()

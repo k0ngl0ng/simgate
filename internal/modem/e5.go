@@ -44,6 +44,10 @@ type E5 struct {
 	smsSeeded bool
 	lastCalls map[string]Call
 	firstSeen map[string]time.Time
+	// deadCalls remembers call objects ModemManager reported as terminated;
+	// MM keeps every call of the boot session in --voice-list-calls and each
+	// mmcli query costs a process spawn, so they are never queried again.
+	deadCalls map[string]bool
 }
 
 const (
@@ -61,6 +65,7 @@ func NewE5() *E5 {
 		knownSMS:         map[string]bool{},
 		lastCalls:        map[string]Call{},
 		firstSeen:        map[string]time.Time{},
+		deadCalls:        map[string]bool{},
 	}
 	go e.pollLoop()
 	return e
@@ -473,22 +478,27 @@ func (e *E5) callPaths(ctx context.Context) ([]string, error) {
 	return uniq, nil
 }
 
-func (e *E5) getCall(ctx context.Context, path string) (Call, bool) {
+// queryCall reads one ModemManager call object.
+//
+//	ok=true          the call is live (state is one of dialing/alerting/ringing/active/held)
+//	gone=true        ModemManager answered and the call is terminated/unknown: never poll it again
+//	both false       mmcli failed or gave something unparseable: transient, retry later
+func (e *E5) queryCall(ctx context.Context, path string) (call Call, gone, ok bool) {
 	out, err := e.mm(ctx, "-J", "--timeout=2", "-o", path)
 	if err != nil {
-		return Call{}, false
+		return Call{}, false, false
 	}
 	var raw any
 	if err := json.Unmarshal([]byte(out), &raw); err != nil {
-		return Call{}, false
+		return Call{}, false, false
 	}
 	props := findCallProps(raw)
 	if props == nil {
-		return Call{}, false
+		return Call{}, false, false
 	}
 	state := mapMMCallState(strVal(props["state"]))
 	if state == "" || state == "ended" {
-		return Call{}, false
+		return Call{}, true, false
 	}
 	id := strings.TrimPrefix(path, e5CallPrefix)
 	number := strVal(props["number"])
@@ -500,16 +510,23 @@ func (e *E5) getCall(ctx context.Context, path string) (Call, bool) {
 		dir = "in"
 	}
 	e.mu.Lock()
-	first, ok := e.firstSeen[id]
-	if !ok {
+	first, seen := e.firstSeen[id]
+	if !seen {
 		first = time.Now()
 		e.firstSeen[id] = first
 	}
 	e.mu.Unlock()
-	return Call{ID: id, Number: number, Dir: dir, State: state, StartedAt: first}, true
+	return Call{ID: id, Number: number, Dir: dir, State: state, StartedAt: first}, false, true
 }
 
-// ActiveCalls lists the live ModemManager call objects.
+func (e *E5) getCall(ctx context.Context, path string) (Call, bool) {
+	c, _, ok := e.queryCall(ctx, path)
+	return c, ok
+}
+
+// ActiveCalls lists the live ModemManager call objects. Ended calls from
+// earlier in the same boot are skipped via deadCalls so a long day of calls
+// cannot slow every poll down to seconds.
 func (e *E5) ActiveCalls(ctx context.Context) ([]Call, error) {
 	ctx, cancel := detach(ctx, 10*time.Second)
 	defer cancel()
@@ -517,10 +534,24 @@ func (e *E5) ActiveCalls(ctx context.Context) ([]Call, error) {
 	if err != nil {
 		return nil, err
 	}
-	res := make([]Call, 0, len(paths))
+	res := make([]Call, 0, 1)
 	for _, p := range paths {
-		if c, ok := e.getCall(ctx, p); ok {
+		e.mu.Lock()
+		dead := e.deadCalls[p]
+		e.mu.Unlock()
+		if dead {
+			continue
+		}
+		c, gone, ok := e.queryCall(ctx, p)
+		if ok {
 			res = append(res, c)
+			continue
+		}
+		if gone {
+			e.mu.Lock()
+			e.deadCalls[p] = true
+			delete(e.firstSeen, strings.TrimPrefix(p, e5CallPrefix))
+			e.mu.Unlock()
 		}
 	}
 	sort.Slice(res, func(i, j int) bool { return res[i].StartedAt.Before(res[j].StartedAt) })
@@ -553,11 +584,14 @@ func (e *E5) Dial(ctx context.Context, number string) (Call, error) {
 	now := time.Now()
 	e.mu.Lock()
 	e.firstSeen[id] = now
+	delete(e.deadCalls, e5CallPrefix+id)
 	e.mu.Unlock()
 	return Call{ID: id, Number: number, Dir: "out", State: "dialing", StartedAt: now}, nil
 }
 
-// Answer accepts a ringing call.
+// Answer accepts a ringing call. Answering a call that already ended returns
+// an error the caller can recognise ("通话已结束"); answering one that is
+// already active is treated as success so double taps are harmless.
 func (e *E5) Answer(ctx context.Context, id string) error {
 	ctx, cancel := detach(ctx, 20*time.Second)
 	defer cancel()
@@ -565,11 +599,33 @@ func (e *E5) Answer(ctx context.Context, id string) error {
 	if !ok {
 		return errors.New("invalid call ID")
 	}
-	_, err := e.mm(ctx, "--timeout=15", "-o", e5CallPrefix+cid, "--accept")
-	return err
+	path := e5CallPrefix + cid
+	if c, gone, alive := e.queryCall(ctx, path); gone {
+		e.mu.Lock()
+		e.deadCalls[path] = true
+		e.mu.Unlock()
+		return errors.New("通话已结束")
+	} else if alive && c.State == "active" {
+		return nil
+	}
+	if _, err := e.mm(ctx, "--timeout=15", "-o", path, "--accept"); err != nil {
+		if c, gone, alive := e.queryCall(ctx, path); gone {
+			e.mu.Lock()
+			e.deadCalls[path] = true
+			e.mu.Unlock()
+			return errors.New("通话已结束")
+		} else if alive && c.State == "active" {
+			return nil
+		}
+		return fmt.Errorf("accept call: %w", err)
+	}
+	return nil
 }
 
-// Hangup ends a live call.
+// Hangup ends a live call and is idempotent: hanging up a call that already
+// ended (far end hung up first, or the UI button was tapped twice) succeeds.
+// ModemManager rejects "--hangup" with "This call was not active, cannot
+// hangup" in that case, which used to surface as an error popup in the app.
 func (e *E5) Hangup(ctx context.Context, id string) error {
 	ctx, cancel := detach(ctx, 20*time.Second)
 	defer cancel()
@@ -577,8 +633,26 @@ func (e *E5) Hangup(ctx context.Context, id string) error {
 	if !ok {
 		return errors.New("invalid call ID")
 	}
-	_, err := e.mm(ctx, "--timeout=15", "-o", e5CallPrefix+cid, "--hangup")
-	return err
+	path := e5CallPrefix + cid
+	if _, gone, _ := e.queryCall(ctx, path); gone {
+		e.mu.Lock()
+		e.deadCalls[path] = true
+		e.mu.Unlock()
+		return nil
+	}
+	if _, err := e.mm(ctx, "--timeout=15", "-o", path, "--hangup"); err != nil {
+		if _, gone, _ := e.queryCall(ctx, path); gone {
+			e.mu.Lock()
+			e.deadCalls[path] = true
+			e.mu.Unlock()
+			return nil
+		}
+		return fmt.Errorf("hangup call: %w", err)
+	}
+	e.mu.Lock()
+	e.deadCalls[path] = true
+	e.mu.Unlock()
+	return nil
 }
 
 // AudioAvailable reports whether the remote voice taps can be opened: the
