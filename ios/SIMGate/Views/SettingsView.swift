@@ -80,7 +80,7 @@ struct SettingsView: View {
                 } header: {
                     Text("声音")
                 } footer: {
-                    Text("来电铃声默认是 iOS 经典马林巴，用于 App 内来电页和后台兜底响铃；通知提示音默认是经典三全音，用于短信、未接来电与来电提醒。系统 CallKit 全屏来电的铃声由 iPhone 系统「电话铃声」决定，App 无法修改。")
+                    Text("来电铃声默认「马林巴琴」，用于 App 内来电页和后台兜底响铃；通知提示音默认「音符」，用于短信、未接来电与来电提醒。系统 CallKit 全屏来电的铃声由 iPhone 系统「电话铃声」决定，App 无法修改。")
                 }
 
                 Section {

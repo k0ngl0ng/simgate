@@ -11,7 +11,7 @@ enum Ringtone: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .classic: return "经典马林巴（iOS 默认）"
+        case .classic: return "马林巴琴（默认）"
         case .tritone: return "三全音"
         case .retro: return "复古电话铃"
         }
@@ -25,7 +25,7 @@ enum NotificationTone: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .tritone: return "经典三全音"
+        case .tritone: return "音符（默认）"
         case .system: return "系统默认（跟随 iPhone 设置）"
         case .chime: return "清脆叮咚"
         }
@@ -35,8 +35,8 @@ enum NotificationTone: String, CaseIterable, Identifiable {
 // MARK: - Synthesized iOS-style sounds
 
 /// Generates ringtones and alert tones at runtime (no bundled audio assets).
-/// The default ringtone is an iOS-style marimba pattern, and the default
-/// notification tone is the classic ascending tri-tone.
+/// The default ringtone is an iOS-style marimba pattern (马林巴琴), and the
+/// default notification tone is the classic three-note "音符" (tri-tone).
 final class SoundLibrary {
     static let shared = SoundLibrary()
 
