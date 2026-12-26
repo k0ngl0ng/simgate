@@ -59,28 +59,22 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Picker("来电铃声", selection: Binding(
-                        get: { model.ringtone },
-                        set: { model.setRingtone($0) }
-                    )) {
-                        ForEach(Ringtone.allCases) { r in
-                            Text(r.title).tag(r.rawValue)
-                        }
+                    NavigationLink {
+                        SoundPickerView(kind: .ringtone)
+                    } label: {
+                        soundRow("来电铃声", model.ringtoneTitle)
                     }
                     Button("试听来电铃声") { model.previewRingtone() }
-                    Picker("通知提示音", selection: Binding(
-                        get: { model.notificationTone },
-                        set: { model.setNotificationTone($0) }
-                    )) {
-                        ForEach(NotificationTone.allCases) { t in
-                            Text(t.title).tag(t.rawValue)
-                        }
+                    NavigationLink {
+                        SoundPickerView(kind: .notification)
+                    } label: {
+                        soundRow("通知提示音", model.notificationToneTitle)
                     }
                     Button("试听通知提示音") { model.previewNotificationTone() }
                 } header: {
                     Text("声音")
                 } footer: {
-                    Text("来电铃声默认「马林巴琴」，用于 App 内来电页和后台兜底响铃；通知提示音默认「音符」，用于短信、未接来电与来电提醒。系统 CallKit 全屏来电的铃声由 iPhone 系统「电话铃声」决定，App 无法修改。")
+                    Text("来电铃声默认「马林巴琴」，用于 App 内来电页和后台兜底响铃；通知提示音默认「音符」，用于短信、未接来电与来电提醒。可在选择页使用 App 内置音色，也可以直接选用 iPhone 内置的系统声音（提示音、经典短信音、系统铃声等）。系统 CallKit 全屏来电的铃声由 iPhone 系统「电话铃声」决定，App 无法修改。")
                 }
 
                 Section {
@@ -124,6 +118,17 @@ struct SettingsView: View {
         }
     }
 
+    private func soundRow(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title)
+            Spacer(minLength: 12)
+            Text(value)
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+
     private func infoRow(_ title: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline) {
             Text(title)
@@ -148,11 +153,124 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0"
     }
 
     private var appBuild: String {
         Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+    }
+}
+
+struct SoundPickerView: View {
+    enum Kind {
+        case ringtone, notification
+
+        var title: String { self == .ringtone ? "来电铃声" : "通知提示音" }
+    }
+
+    let kind: Kind
+    @EnvironmentObject var model: AppModel
+    @State private var query = ""
+
+    private struct Option: Identifiable {
+        let id: String
+        let title: String
+        let detail: String?
+    }
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(builtinOptions) { option in
+                    row(option, selected: isSelected(option.id)) {
+                        choose(option.id)
+                    }
+                }
+            } header: {
+                Text("内置")
+            } footer: {
+                Text("App 实时合成的 iOS 风格音色，不占存储空间。")
+            }
+
+            let systems = filteredSystem
+            if !systems.isEmpty {
+                Section {
+                    ForEach(systems) { option in
+                        row(option, selected: isSelected(option.id)) {
+                            choose(option.id)
+                        }
+                    }
+                } header: {
+                    Text("系统声音（\(systems.count)）")
+                } footer: {
+                    Text(kind == .ringtone
+                         ? "来自 iPhone 系统内置的提示音与铃声文件，点击即可选中并试听。"
+                         : "来自 iPhone 系统内置的提示音文件（aiff / wav / caf），可用于短信与来电提醒通知。")
+                }
+            }
+        }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索声音")
+        .navigationTitle(kind.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear { model.stopSoundPreview() }
+    }
+
+    private var builtinOptions: [Option] {
+        switch kind {
+        case .ringtone:
+            return Ringtone.allCases.map { Option(id: $0.rawValue, title: $0.title, detail: "内置") }
+        case .notification:
+            return NotificationTone.allCases.map { Option(id: $0.rawValue, title: $0.title, detail: "内置") }
+        }
+    }
+
+    private var filteredSystem: [Option] {
+        let source = kind == .ringtone
+            ? SystemSoundCatalog.shared.ringtoneSounds
+            : SystemSoundCatalog.shared.notificationSounds
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return source
+            .filter { q.isEmpty || $0.title.lowercased().contains(q)
+                || $0.url.lastPathComponent.lowercased().contains(q) }
+            .map { Option(id: $0.id, title: $0.title, detail: $0.url.lastPathComponent) }
+    }
+
+    private func isSelected(_ id: String) -> Bool {
+        kind == .ringtone ? model.ringtone == id : model.notificationTone == id
+    }
+
+    private func choose(_ id: String) {
+        switch kind {
+        case .ringtone:
+            model.setRingtone(id)
+            model.previewRingtone(id)
+        case .notification:
+            model.setNotificationTone(id)
+            model.previewNotificationTone(id)
+        }
+    }
+
+    private func row(_ option: Option, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(option.title)
+                        .foregroundColor(.primary)
+                    if let d = option.detail {
+                        Text(d)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark")
+                        .foregroundColor(.accentColor)
+                }
+            }
+        }
+        .buttonStyle(.plain)
     }
 }
 

@@ -32,6 +32,145 @@ enum NotificationTone: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - System sounds (read from iOS system audio files)
+
+struct SystemSound: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let url: URL
+}
+
+/// Catalog of the iOS built-in alert tones / ringtones that this app can read
+/// from the system audio directories. Falls back gracefully (empty) if the OS
+/// does not expose the files; the synthesized built-in sounds always work.
+final class SystemSoundCatalog {
+    static let shared = SystemSoundCatalog()
+
+    private(set) var notificationSounds: [SystemSound] = []
+    private(set) var ringtoneSounds: [SystemSound] = []
+    private var lookup: [String: SystemSound] = [:]
+    private var loaded = false
+
+    private static let searchDirs = [
+        "/System/Library/Audio/UISounds",
+        "/System/Library/Audio/Ringtones",
+        "/Library/Ringtones",
+    ]
+    private static let audioExts: Set<String> = ["caf", "aiff", "aif", "wav", "m4r", "m4a", "mp3"]
+    private static let notifExts: Set<String> = ["caf", "aiff", "aif", "wav"]
+
+    private static let titles: [String: String] = [
+        // Message / alert tones (UISounds)
+        "sms-received1": "音符（短信 1）",
+        "sms-received2": "风铃（短信 2）",
+        "sms-received3": "玻璃（短信 3）",
+        "sms-received4": "号角（短信 4）",
+        "sms-received5": "铃铛（短信 5）",
+        "sms-received6": "电子（短信 6）",
+        "receivedmessage": "收到信息",
+        "new-mail": "新邮件",
+        "mail-sent": "邮件已发送",
+        "voicemail": "语音留言",
+        "calendar": "日历提醒",
+        "reminder": "提醒事项",
+        "alarm": "闹钟",
+        "begin_record": "开始录音",
+        "end_record": "结束录音",
+        "photosshutter": "快门",
+        "photo_shutter": "快门",
+        "lock": "锁定",
+        "unlock": "解锁",
+        "tock": "滴答",
+        "jbl_begin": "系统提示",
+        "jbl_cancel": "取消",
+        "jbl_confirm": "确认",
+        "jbl_end": "提示结束",
+        // Ringtones
+        "marimba": "马林巴琴",
+        "reflection": "倒影",
+        "opening": "开场",
+        "scientist": "科学家",
+        "silk": "丝绸",
+        "slowjourney": "缓行",
+        "strum": "拨弦",
+        "nightowl": "夜猫子",
+        "twinkle": "闪烁",
+        "uplifting": "振奋",
+        "illusion": "幻境",
+        "chimes": "风铃",
+        "journey": "旅程",
+        "sencha": "煎茶",
+        "spring": "春",
+        "summertime": "夏日",
+        "daybreak": "破晓",
+        "sunset": "日落",
+        "oldphone": "老电话",
+        "standard": "标准",
+    ]
+
+    private init() { reload() }
+
+    func title(for id: String) -> String? {
+        if let s = lookup[id] { return s.title }
+        guard id.hasPrefix("sys:") else { return nil }
+        let name = (String(id.dropFirst(4)) as NSString).lastPathComponent
+        return Self.friendlyTitle(fileName: name)
+    }
+
+    func url(for id: String) -> URL? {
+        if let s = lookup[id] { return s.url }
+        guard id.hasPrefix("sys:") else { return nil }
+        let path = String(id.dropFirst(4))
+        return FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
+    }
+
+    func reload() {
+        loaded = true
+        lookup.removeAll()
+        let fm = FileManager.default
+        var found: [String: SystemSound] = [:]
+
+        for dir in Self.searchDirs {
+            guard let enumerator = fm.enumerator(atPath: dir) else { continue }
+            while let rel = enumerator.nextObject() as? String {
+                let full = (dir as NSString).appendingPathComponent(rel)
+                let name = (rel as NSString).lastPathComponent
+                let ext = (name as NSString).pathExtension.lowercased()
+                guard Self.audioExts.contains(ext) else { continue }
+                let lower = name.lowercased()
+                // Skip keyboard / typing noises — too many and not useful as alerts.
+                if lower.hasPrefix("key_press") || lower.contains("keyboard") { continue }
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: full, isDirectory: &isDir), !isDir.boolValue else { continue }
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: full), options: .mappedIfSafe),
+                      !data.isEmpty else { continue }
+                let id = "sys:" + full
+                if found[id] == nil {
+                    found[id] = SystemSound(id: id, title: Self.friendlyTitle(fileName: name),
+                                            url: URL(fileURLWithPath: full))
+                }
+            }
+        }
+
+        let all = found.values.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        lookup = found
+        // Notification custom sounds must be in aiff/wav/caf format.
+        notificationSounds = all.filter { Self.notifExts.contains($0.url.pathExtension.lowercased()) }
+        ringtoneSounds = all
+    }
+
+    private static func friendlyTitle(fileName: String) -> String {
+        let base = (fileName as NSString).deletingPathExtension
+        let key = base.lowercased()
+        if let t = titles[key] { return t }
+        // "sms-received1" -> "Sms received1"
+        let cleaned = base.replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+        let parts = cleaned.split(separator: " ").map { $0.prefix(1).uppercased() + $0.dropFirst() }
+        return parts.isEmpty ? base : parts.joined(separator: " ")
+    }
+}
+
 // MARK: - Synthesized iOS-style sounds
 
 /// Generates ringtones and alert tones at runtime (no bundled audio assets).
@@ -62,31 +201,45 @@ final class SoundLibrary {
     }
 
     /// File name inside Library/Sounds for UNNotificationSound, or nil when
-    /// the system default sound should be used.
-    func notificationFileName(for tone: NotificationTone) -> String? {
-        let name: String
-        let key: String
-        switch tone {
-        case .system:
-            return nil
-        case .tritone:
-            name = "simgate-tritone.wav"
-            key = "notif-tritone"
-        case .chime:
-            name = "simgate-chime.wav"
-            key = "notif-chime"
-        }
-        if !prepared.contains(name) {
-            let data = notificationData(tone)
-            if let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
-                .appendingPathComponent("Sounds", isDirectory: true) {
-                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                try? data.write(to: dir.appendingPathComponent(name), options: .atomic)
+    /// the system default sound should be used. Accepts a built-in raw value
+    /// or a catalog id ("sys:/path/to/file.caf", copied into Library/Sounds).
+    func notificationFileName(for raw: String) -> String? {
+        if let tone = NotificationTone(rawValue: raw) {
+            let name: String
+            switch tone {
+            case .system:
+                return nil
+            case .tritone:
+                name = "simgate-tritone.wav"
+            case .chime:
+                name = "simgate-chime.wav"
             }
-            prepared.insert(name)
+            prepareNotificationFile(name: name, data: notificationData(tone))
+            return name
         }
-        _ = key
+        guard raw.hasPrefix("sys:"),
+              let url = SystemSoundCatalog.shared.url(for: raw),
+              SystemSoundCatalog.shared.notificationSounds.contains(where: { $0.id == raw }) else {
+            return nil
+        }
+        let ext = url.pathExtension.lowercased()
+        let base = url.deletingPathExtension().lastPathComponent
+            .replacingOccurrences(of: " ", with: "_")
+        let name = "simgate-sys-\(base).\(ext)"
+        if !prepared.contains(name), let data = try? Data(contentsOf: url) {
+            prepareNotificationFile(name: name, data: data)
+        }
         return name
+    }
+
+    private func prepareNotificationFile(name: String, data: Data) {
+        guard !prepared.contains(name) else { return }
+        if let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Sounds", isDirectory: true) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? data.write(to: dir.appendingPathComponent(name), options: .atomic)
+        }
+        prepared.insert(name)
     }
 
     func notificationData(_ tone: NotificationTone) -> Data {
@@ -264,22 +417,41 @@ final class SoundPreview {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
         try? session.setActive(true)
-        player = try? AVAudioPlayer(data: SoundLibrary.shared.ringtoneData(id))
+        if id.hasPrefix("sys:"), let url = SystemSoundCatalog.shared.url(for: id) {
+            // System rings can be long; preview a few seconds at most.
+            player = try? AVAudioPlayer(contentsOf: url)
+            if player == nil {
+                player = try? AVAudioPlayer(data: SoundLibrary.shared.ringtoneData(Ringtone.classic.rawValue))
+            }
+        } else {
+            player = try? AVAudioPlayer(data: SoundLibrary.shared.ringtoneData(id))
+        }
         player?.numberOfLoops = 0
         player?.volume = 1.0
         player?.play()
     }
 
-    func playNotification(_ tone: NotificationTone) {
+    func playNotification(_ raw: String) {
         stop()
-        if tone == .system {
-            AudioServicesPlaySystemSound(1007)
+        if let tone = NotificationTone(rawValue: raw) {
+            if tone == .system {
+                AudioServicesPlaySystemSound(1007)
+                return
+            }
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try? session.setActive(true)
+            player = try? AVAudioPlayer(data: SoundLibrary.shared.notificationData(tone))
+            player?.numberOfLoops = 0
+            player?.volume = 1.0
+            player?.play()
             return
         }
+        guard raw.hasPrefix("sys:"), let url = SystemSoundCatalog.shared.url(for: raw) else { return }
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         try? session.setActive(true)
-        player = try? AVAudioPlayer(data: SoundLibrary.shared.notificationData(tone))
+        player = try? AVAudioPlayer(contentsOf: url)
         player?.numberOfLoops = 0
         player?.volume = 1.0
         player?.play()
@@ -311,12 +483,18 @@ final class Ringer {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
             try session.setActive(true)
             let selected = UserDefaults.standard.string(forKey: "simgate.ringtone") ?? ""
-            let data = SoundLibrary.shared.ringtoneData(selected)
-            let p = try AVAudioPlayer(data: data)
-            p.numberOfLoops = -1
-            p.volume = 1.0
-            p.prepareToPlay()
-            p.play()
+            var p: AVAudioPlayer?
+            if selected.hasPrefix("sys:"), let url = SystemSoundCatalog.shared.url(for: selected) {
+                p = try? AVAudioPlayer(contentsOf: url)
+            }
+            if p == nil {
+                let data = SoundLibrary.shared.ringtoneData(selected)
+                p = try AVAudioPlayer(data: data)
+            }
+            p?.numberOfLoops = -1
+            p?.volume = 1.0
+            p?.prepareToPlay()
+            p?.play()
             player?.stop()
             player = p
         } catch {

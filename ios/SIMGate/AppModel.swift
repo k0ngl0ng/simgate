@@ -105,10 +105,12 @@ final class AppModel: ObservableObject {
         if UserDefaults.standard.object(forKey: "simgate.batterySaver") != nil {
             batterySaver = UserDefaults.standard.bool(forKey: "simgate.batterySaver")
         }
-        if let r = UserDefaults.standard.string(forKey: "simgate.ringtone"), Ringtone(rawValue: r) != nil {
+        if let r = UserDefaults.standard.string(forKey: "simgate.ringtone"),
+           Ringtone(rawValue: r) != nil || r.hasPrefix("sys:") {
             ringtone = r
         }
-        if let t = UserDefaults.standard.string(forKey: "simgate.notificationTone"), NotificationTone(rawValue: t) != nil {
+        if let t = UserDefaults.standard.string(forKey: "simgate.notificationTone"),
+           NotificationTone(rawValue: t) != nil || t.hasPrefix("sys:") {
             notificationTone = t
         }
         if UserDefaults.standard.object(forKey: "simgate.callkit") != nil {
@@ -865,8 +867,18 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(on, forKey: batterySaverKey)
     }
 
+    var ringtoneTitle: String {
+        if let r = Ringtone(rawValue: ringtone) { return r.title }
+        return SystemSoundCatalog.shared.title(for: ringtone) ?? Ringtone.classic.title
+    }
+
+    var notificationToneTitle: String {
+        if let t = NotificationTone(rawValue: notificationTone) { return t.title }
+        return SystemSoundCatalog.shared.title(for: notificationTone) ?? NotificationTone.tritone.title
+    }
+
     func setRingtone(_ id: String) {
-        guard Ringtone(rawValue: id) != nil else { return }
+        guard Ringtone(rawValue: id) != nil || id.hasPrefix("sys:") else { return }
         ringtone = id
         UserDefaults.standard.set(id, forKey: ringtoneKey)
         // Apply immediately if an incoming call is ringing in the foreground.
@@ -876,18 +888,17 @@ final class AppModel: ObservableObject {
     }
 
     func setNotificationTone(_ id: String) {
-        guard NotificationTone(rawValue: id) != nil else { return }
+        guard NotificationTone(rawValue: id) != nil || id.hasPrefix("sys:") else { return }
         notificationTone = id
         UserDefaults.standard.set(id, forKey: notificationToneKey)
     }
 
-    func previewRingtone() {
-        SoundPreview.shared.playRingtone(ringtone)
+    func previewRingtone(_ id: String? = nil) {
+        SoundPreview.shared.playRingtone(id ?? ringtone)
     }
 
-    func previewNotificationTone() {
-        let tone = NotificationTone(rawValue: notificationTone) ?? .tritone
-        SoundPreview.shared.playNotification(tone)
+    func previewNotificationTone(_ id: String? = nil) {
+        SoundPreview.shared.playNotification(id ?? notificationTone)
     }
 
     func stopSoundPreview() {

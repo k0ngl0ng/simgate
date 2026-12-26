@@ -60,12 +60,12 @@ final class Notifier {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
-    /// Notification sound picked in Settings -> 声音 (default: classic
-    /// tri-tone written into Library/Sounds; "system" uses iPhone's default).
+    /// Notification sound picked in Settings -> 声音 (built-in synthesized
+    /// tone written into Library/Sounds, a copied system sound, or nil for
+    /// iPhone's default).
     private func alertSound() -> UNNotificationSound {
         let raw = UserDefaults.standard.string(forKey: "simgate.notificationTone") ?? ""
-        let tone = NotificationTone(rawValue: raw) ?? .tritone
-        if let name = SoundLibrary.shared.notificationFileName(for: tone) {
+        if let name = SoundLibrary.shared.notificationFileName(for: raw) {
             return UNNotificationSound(named: UNNotificationSoundName(name))
         }
         return .default
