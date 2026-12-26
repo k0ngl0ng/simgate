@@ -164,13 +164,13 @@ final class KeepAlive {
 private extension Data {
     mutating func appendLE16(_ v: UInt16) {
         var x = v.littleEndian
-        let bytes = withUnsafeBytes(of: &x) { Array($0) }
+        let bytes = Swift.withUnsafeBytes(of: &x) { Array($0) }
         append(contentsOf: bytes)
     }
 
     mutating func appendLE32(_ v: UInt32) {
         var x = v.littleEndian
-        let bytes = withUnsafeBytes(of: &x) { Array($0) }
+        let bytes = Swift.withUnsafeBytes(of: &x) { Array($0) }
         append(contentsOf: bytes)
     }
 }
