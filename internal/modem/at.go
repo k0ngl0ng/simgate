@@ -366,6 +366,15 @@ func (a *AT) Hangup(ctx context.Context, id string) error {
 	return nil
 }
 
+// SendDTMF sends a DTMF tone with the 3GPP AT+VTS command.
+func (a *AT) SendDTMF(ctx context.Context, id, digit string) error {
+	if len(digit) != 1 || !strings.Contains("0123456789*#", digit) {
+		return errors.New("at: invalid DTMF digit")
+	}
+	_, err := a.p.roundTrip("AT+VTS=\""+digit+"\"", 5*time.Second, "OK")
+	return err
+}
+
 // ---------------------------------------------------------------- SMS
 
 func (a *AT) ListSMS(ctx context.Context) ([]SMS, error) {

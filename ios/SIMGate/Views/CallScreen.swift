@@ -1,8 +1,71 @@
 import SwiftUI
+import UIKit
+
+// MARK: - Carrier / signal badge
+
+/// Five-step cellular signal bars (0...5) used by the dialer and call screens.
+struct SignalBars: View {
+    var strength: Int
+    var registered: Bool
+    var color: Color = .primary
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 2) {
+            ForEach(0..<5, id: \.self) { index in
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(color.opacity(lit(index) ? 1.0 : 0.28))
+                    .frame(width: 3.5, height: CGFloat(5 + index * 3))
+            }
+        }
+        .frame(height: 17, alignment: .bottom)
+        .accessibilityHidden(true)
+    }
+
+    private func lit(_ index: Int) -> Bool {
+        registered && index < max(0, min(5, strength))
+    }
+}
+
+/// Carrier name + signal bars, e.g. "▂▄▆ 中国联通".
+struct ServiceBadge: View {
+    var modem: ModemStatus?
+    var color: Color = .primary
+
+    var body: some View {
+        HStack(spacing: 6) {
+            SignalBars(strength: modem?.signal ?? 0,
+                       registered: modem?.registered ?? false,
+                       color: color)
+            Text(label)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(color.opacity(0.85))
+                .lineLimit(1)
+        }
+    }
+
+    private var label: String {
+        guard let modem else { return "未连接设备" }
+        if modem.present == false { return "未检测到设备" }
+        if modem.registered != true { return "无服务" }
+        if let op = modem.op, !op.isEmpty { return op }
+        return "SIMGate"
+    }
+}
+
+// MARK: - Call screen
 
 struct CallScreen: View {
     @EnvironmentObject var model: AppModel
     @State private var pulse = false
+    @State private var keypadVisible = false
+    @State private var dtmfDigits = ""
+
+    private let digits: [[(String, String)]] = [
+        [("1", ""), ("2", "ABC"), ("3", "DEF")],
+        [("4", "GHI"), ("5", "JKL"), ("6", "MNO")],
+        [("7", "PQRS"), ("8", "TUV"), ("9", "WXYZ")],
+        [("*", ""), ("0", "+"), ("#", "")],
+    ]
 
     var body: some View {
         ZStack {
@@ -13,14 +76,24 @@ struct CallScreen: View {
         }
         .interactiveDismissDisabled(true)
         .preferredColorScheme(.dark)
-        .onAppear { pulse = true }
+        .onAppear {
+            pulse = true
+            model.dtmfError = nil
+        }
+        .onChange(of: model.focusCall?.id) { _ in
+            keypadVisible = false
+            dtmfDigits = ""
+            model.dtmfError = nil
+        }
     }
 
     private var background: some View {
-        LinearGradient(colors: [Color(red: 0.06, green: 0.13, blue: 0.22),
-                                Color(red: 0.02, green: 0.03, blue: 0.06)],
-                       startPoint: .top, endPoint: .bottom)
-            .ignoresSafeArea()
+        LinearGradient(stops: [
+            .init(color: Color(red: 0.10, green: 0.13, blue: 0.20), location: 0.0),
+            .init(color: Color(red: 0.035, green: 0.04, blue: 0.07), location: 0.55),
+            .init(color: Color(red: 0.015, green: 0.015, blue: 0.025), location: 1.0),
+        ], startPoint: .top, endPoint: .bottom)
+        .ignoresSafeArea()
     }
 
     @ViewBuilder
@@ -32,54 +105,46 @@ struct CallScreen: View {
         }
     }
 
+    private var serviceBadge: some View {
+        ServiceBadge(modem: model.status?.modem, color: .white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Capsule().fill(Color.white.opacity(0.10)))
+    }
+
     // MARK: - Incoming call
 
     private func incomingView(_ call: Call) -> some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 40)
+            serviceBadge
+                .padding(.top, 8)
+            Spacer(minLength: 16)
+            avatar(symbol: "person.fill")
             Text("来电")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundColor(.white.opacity(0.7))
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(.white.opacity(0.65))
+                .padding(.top, 18)
             Text(call.number)
-                .font(.system(size: 36, weight: .semibold))
+                .font(.system(size: 34, weight: .semibold))
                 .foregroundColor(.white)
                 .minimumScaleFactor(0.5)
                 .lineLimit(1)
                 .padding(.top, 8)
                 .padding(.horizontal, 24)
             Text(subtitle)
-                .font(.system(size: 15))
+                .font(.system(size: 14))
                 .foregroundColor(.white.opacity(0.6))
-                .padding(.top, 6)
+                .padding(.top, 8)
             Spacer()
             HStack(spacing: 92) {
-                Button {
+                callActionButton(symbol: "phone.down.fill", title: "拒绝", color: Color.red) {
                     model.decline(call.id)
-                } label: {
-                    VStack(spacing: 8) {
-                        circle(symbol: "phone.down.fill", color: Color.red)
-                        Text("拒绝")
-                            .font(.system(size: 13))
-                            .foregroundColor(.white.opacity(0.7))
-                    }
                 }
-                .buttonStyle(.plain)
-
-                Button {
+                callActionButton(symbol: "phone.fill", title: "接听", color: Color.green, pulsing: true) {
                     model.answer(call.id)
-                } label: {
-                    VStack(spacing: 8) {
-                        circle(symbol: "phone.fill", color: Color.green)
-                        Text("接听")
-                            .font(.system(size: 13))
-                            .foregroundColor(.white.opacity(0.7))
-                    }
                 }
-                .buttonStyle(.plain)
-                .scaleEffect(pulse ? 1.05 : 1.0)
-                .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: pulse)
             }
-            .padding(.bottom, 56)
+            .padding(.bottom, 48)
         }
     }
 
@@ -87,50 +152,58 @@ struct CallScreen: View {
 
     private func activeView(_ call: Call) -> some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 40)
+            serviceBadge
+                .padding(.top, 8)
+
+            Spacer(minLength: keypadVisible ? 8 : 14)
+
+            if !keypadVisible {
+                avatar(symbol: call.dir == "out" ? "phone.arrow.up.right.fill" : "person.fill")
+                    .padding(.bottom, 14)
+            }
+
             Text(call.number)
-                .font(.system(size: 36, weight: .semibold))
+                .font(.system(size: 34, weight: .semibold))
                 .foregroundColor(.white)
                 .minimumScaleFactor(0.5)
                 .lineLimit(1)
                 .padding(.horizontal, 24)
 
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                VStack(spacing: 6) {
+                VStack(spacing: 5) {
                     Text(stateTitle(call))
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundColor(.white.opacity(0.8))
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(.white.opacity(0.78))
                     if call.state == "active" {
                         Text(timerText(call, now: context.date))
                             .font(.system(size: 15, weight: .medium, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.7))
+                            .foregroundColor(.white.opacity(0.68))
                     }
                 }
-                .padding(.top, 10)
+                .padding(.top, 8)
             }
 
-            if let issue = audioIssueText(call) {
+            if keypadVisible {
+                dtmfEntryRow
+            }
+
+            if !keypadVisible, let issue = audioIssueText(call) {
                 Text(issue)
                     .font(.system(size: 13))
                     .foregroundColor(Color(red: 1.0, green: 0.82, blue: 0.35))
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 32)
-                    .padding(.top, 14)
+                    .padding(.top, 12)
             }
 
-            Spacer()
+            Spacer(minLength: 10)
 
-            HStack(spacing: 48) {
-                controlButton(icon: model.callAudio.isMuted ? "mic.slash.fill" : "mic.fill",
-                              title: "静音",
-                              active: model.callAudio.isMuted) {
-                    model.toggleMute()
-                }
-                controlButton(icon: model.callAudio.speakerOn ? "speaker.wave.2.fill" : "speaker.wave.2",
-                              title: "扬声器",
-                              active: model.callAudio.speakerOn) {
-                    model.toggleSpeaker()
-                }
+            if keypadVisible {
+                dtmfPad(call)
+                collapseKeypadButton
+                    .padding(.top, 8)
+            } else {
+                controls(for: call)
             }
 
             Button {
@@ -139,11 +212,154 @@ struct CallScreen: View {
                 circle(symbol: "phone.down.fill", color: Color.red, size: 72)
             }
             .buttonStyle(.plain)
-            .padding(.top, 30)
-            .padding(.bottom, 46)
+            .padding(.top, keypadVisible ? 10 : 28)
+            .padding(.bottom, 40)
             .accessibilityLabel("挂断")
         }
+        .padding(.horizontal, 20)
+    }
+
+    // MARK: - Controls
+
+    private func controls(for call: Call) -> some View {
+        HStack(spacing: 44) {
+            controlButton(icon: model.callAudio.isMuted ? "mic.slash.fill" : "mic.fill",
+                          title: "静音",
+                          active: model.callAudio.isMuted) {
+                model.toggleMute()
+            }
+            controlButton(icon: "circle.grid.3x3.fill",
+                          title: "键盘",
+                          active: false,
+                          enabled: call.state == "active") {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    keypadVisible = true
+                    dtmfDigits = ""
+                    model.dtmfError = nil
+                }
+            }
+            controlButton(icon: model.callAudio.speakerOn ? "speaker.wave.2.fill" : "speaker.wave.2",
+                          title: "免提",
+                          active: model.callAudio.speakerOn) {
+                model.toggleSpeaker()
+            }
+        }
+    }
+
+    private func controlButton(icon: String,
+                               title: String,
+                               active: Bool,
+                               enabled: Bool = true,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: 23, weight: .medium))
+                    .foregroundColor(active ? Color.black : Color.white)
+                    .frame(width: 68, height: 68)
+                    .background(Circle().fill(active ? Color.white : Color.white.opacity(0.16)))
+                Text(title)
+                    .font(.system(size: 13))
+                    .foregroundColor(.white.opacity(0.8))
+            }
+            .opacity(enabled ? 1 : 0.38)
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(Text(title))
+    }
+
+    // MARK: - DTMF keypad
+
+    private var dtmfEntryRow: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 6) {
+                Text(dtmfDigits.isEmpty ? " " : dtmfDigits)
+                    .font(.system(size: 26, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+                if !dtmfDigits.isEmpty {
+                    Button {
+                        if !dtmfDigits.isEmpty { dtmfDigits.removeLast() }
+                    } label: {
+                        Image(systemName: "delete.left.fill")
+                            .font(.system(size: 18))
+                            .foregroundColor(.white.opacity(0.7))
+                            .frame(width: 34, height: 34)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("删除")
+                }
+            }
+            .frame(height: 36)
+            if let err = model.dtmfError, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 12))
+                    .foregroundColor(Color(red: 1.0, green: 0.82, blue: 0.35))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+            }
+        }
+        .padding(.top, 8)
         .padding(.horizontal, 24)
+    }
+
+    private func dtmfPad(_ call: Call) -> some View {
+        VStack(spacing: 10) {
+            ForEach(digits.indices, id: \.self) { row in
+                HStack(spacing: 20) {
+                    ForEach(digits[row].indices, id: \.self) { col in
+                        dtmfKey(digits[row][col].0, digits[row][col].1, call: call)
+                    }
+                }
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private func dtmfKey(_ digit: String, _ letters: String, call: Call) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            if dtmfDigits.count < 40 { dtmfDigits += digit }
+            model.sendDTMF(digit, callID: call.id)
+        } label: {
+            VStack(spacing: 0) {
+                Text(digit)
+                    .font(.system(size: 25, weight: .regular))
+                    .foregroundColor(.white)
+                Text(letters.isEmpty ? " " : letters)
+                    .font(.system(size: 8, weight: .semibold))
+                    .kerning(1.2)
+                    .foregroundColor(.white.opacity(0.6))
+            }
+            .frame(width: 58, height: 58)
+            .background(Circle().fill(Color.white.opacity(0.14)))
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(call.state != "active")
+        .opacity(call.state == "active" ? 1 : 0.4)
+        .accessibilityLabel(Text(letters.isEmpty ? digit : "\(digit), \(letters)"))
+    }
+
+    private var collapseKeypadButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                keypadVisible = false
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "keyboard.chevron.compact.down")
+                Text("收起键盘")
+            }
+            .font(.system(size: 13, weight: .medium))
+            .foregroundColor(.white.opacity(0.75))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(Capsule().fill(Color.white.opacity(0.12)))
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Pieces
@@ -155,28 +371,42 @@ struct CallScreen: View {
         return "SIMGate"
     }
 
+    private func avatar(symbol: String) -> some View {
+        ZStack {
+            Circle()
+                .fill(LinearGradient(colors: [Color.white.opacity(0.22), Color.white.opacity(0.08)],
+                                     startPoint: .topLeading, endPoint: .bottomTrailing))
+                .frame(width: 92, height: 92)
+            Image(systemName: symbol)
+                .font(.system(size: 38, weight: .medium))
+                .foregroundColor(.white.opacity(0.9))
+        }
+    }
+
+    private func callActionButton(symbol: String,
+                                  title: String,
+                                  color: Color,
+                                  pulsing: Bool = false,
+                                  action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 8) {
+                circle(symbol: symbol, color: color)
+                Text(title)
+                    .font(.system(size: 13))
+                    .foregroundColor(.white.opacity(0.72))
+            }
+        }
+        .buttonStyle(.plain)
+        .scaleEffect(pulsing ? (pulse ? 1.05 : 1.0) : 1.0)
+        .animation(pulsing ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : nil, value: pulse)
+    }
+
     private func circle(symbol: String, color: Color, size: CGFloat = 78) -> some View {
         Image(systemName: symbol)
             .font(.system(size: 30, weight: .semibold))
             .foregroundColor(.white)
             .frame(width: size, height: size)
             .background(Circle().fill(color))
-    }
-
-    private func controlButton(icon: String, title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(spacing: 8) {
-                Image(systemName: icon)
-                    .font(.system(size: 24, weight: .medium))
-                    .foregroundColor(active ? Color.black : Color.white)
-                    .frame(width: 68, height: 68)
-                    .background(Circle().fill(active ? Color.white : Color.white.opacity(0.16)))
-                Text(title)
-                    .font(.system(size: 13))
-                    .foregroundColor(.white.opacity(0.8))
-            }
-        }
-        .buttonStyle(.plain)
     }
 
     private func stateTitle(_ call: Call) -> String {

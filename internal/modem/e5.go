@@ -657,6 +657,49 @@ func (e *E5) Hangup(ctx context.Context, id string) error {
 	return nil
 }
 
+// SendDTMF plays one in-call DTMF tone ("0"-"9", "*", "#") for IVR menus.
+// The device ships a patched mmcli exposing --send-dtmf (the same call the
+// vendor phone UI uses); ModemManager rejects it unless the call is active.
+func (e *E5) SendDTMF(ctx context.Context, id, digit string) error {
+	ctx, cancel := detach(ctx, 10*time.Second)
+	defer cancel()
+	cid, ok := e5CallID(id)
+	if !ok {
+		return errors.New("invalid call ID")
+	}
+	if len(digit) != 1 || !strings.Contains("0123456789*#", digit) {
+		return errors.New("invalid DTMF digit")
+	}
+	path := e5CallPrefix + cid
+	if c, gone, alive := e.queryCall(ctx, path); gone {
+		e.mu.Lock()
+		e.deadCalls[path] = true
+		e.mu.Unlock()
+		return errors.New("通话已结束")
+	} else if alive && c.State != "active" {
+		return errors.New("通话未接通，无法发送按键")
+	}
+	if _, err := e.mm(ctx, "--timeout=5", "-o", path, "--send-dtmf="+digit); err != nil {
+		if c, gone, alive := e.queryCall(ctx, path); gone {
+			e.mu.Lock()
+			e.deadCalls[path] = true
+			e.mu.Unlock()
+			return errors.New("通话已结束")
+		} else if alive && c.State != "active" {
+			return errors.New("通话未接通，无法发送按键")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "couldn't find call") || strings.Contains(msg, "not active") {
+			e.mu.Lock()
+			e.deadCalls[path] = true
+			e.mu.Unlock()
+			return errors.New("通话已结束")
+		}
+		return fmt.Errorf("send dtmf: %w", err)
+	}
+	return nil
+}
+
 // AudioAvailable reports whether the remote voice taps can be opened: the
 // vendor voice scene service and the ALSA tools it depends on must exist (see
 // e5_audio.go for the exact PCM front-ends and mixer switches).

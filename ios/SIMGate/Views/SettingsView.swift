@@ -51,6 +51,17 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle("后台来电使用系统界面", isOn: Binding(
+                        get: { model.useSystemCallUI },
+                        set: { model.setSystemCallUI($0) }
+                    ))
+                } header: {
+                    Text("来电")
+                } footer: {
+                    Text("开启后，App 在后台或锁屏时通过系统来电界面（CallKit）全屏提醒并使用系统铃声。国行 iPhone 或受系统限制的机型可能不显示系统来电界面：如锁屏来电没有全屏界面，请关闭此项，改用应用内铃声 + 重复通知提醒，点击通知或回到 App 即显示全屏来电页。")
+                }
+
+                Section {
                     Button("解除配对", role: .destructive) {
                         showUnpair = true
                     }

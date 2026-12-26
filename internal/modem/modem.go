@@ -82,6 +82,7 @@ type Modem interface {
 	Dial(ctx context.Context, number string) (Call, error)
 	Answer(ctx context.Context, id string) error
 	Hangup(ctx context.Context, id string) error
+	SendDTMF(ctx context.Context, id, digit string) error
 	OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 	Events() <-chan Event
 	Close() error

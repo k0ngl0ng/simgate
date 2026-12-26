@@ -165,6 +165,7 @@ simgated -modem e5 -listen 0.0.0.0:8080 -state /etc/simgate -name "Changxing-60"
 | POST | `/api/v1/call/dial` | `{number}` |
 | POST | `/api/v1/call/answer` | `{id}` |
 | POST | `/api/v1/call/hangup` | `{id}` |
+| POST | `/api/v1/call/dtmf` | `{id,digit}` 通话中按键音（`0-9*#`） |
 | GET | `/api/v1/events` | SSE：`sms.new` / `call.update` / `status` |
 | GET | `/api/v1/audio/out?call=<id>` | 下行 PCM 流（8 kHz mono S16LE） |
 | POST | `/api/v1/audio/in?call=<id>` | 上行 PCM（原始 body） |

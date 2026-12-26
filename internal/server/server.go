@@ -267,6 +267,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/call/dial", s.auth(s.handleDial))
 	s.mux.HandleFunc("POST /api/v1/call/answer", s.auth(s.handleAnswer))
 	s.mux.HandleFunc("POST /api/v1/call/hangup", s.auth(s.handleHangup))
+	s.mux.HandleFunc("POST /api/v1/call/dtmf", s.auth(s.handleDTMF))
 	s.mux.HandleFunc("GET /api/v1/events", s.auth(s.handleEvents))
 	s.mux.HandleFunc("GET /api/v1/audio/out", s.auth(s.handleAudioOut))
 	s.mux.HandleFunc("POST /api/v1/audio/in", s.auth(s.handleAudioIn))
@@ -698,6 +699,35 @@ func (s *Server) handleHangup(w http.ResponseWriter, r *http.Request, c *Client)
 	}
 	s.closeAudio(req.ID)
 	s.diagf("hangup %s by %s ok", req.ID, c.Name)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleDTMF plays one in-call keypad tone (IVR menus, customer service).
+func (s *Server) handleDTMF(w http.ResponseWriter, r *http.Request, c *Client) {
+	var req struct {
+		ID    string `json:"id"`
+		Digit string `json:"digit"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.ID == "" {
+		writeErr(w, http.StatusBadRequest, "需要通话 id")
+		return
+	}
+	if len(req.Digit) != 1 || !strings.Contains("0123456789*#", req.Digit) {
+		writeErr(w, http.StatusBadRequest, "无效的按键")
+		return
+	}
+	if err := s.modem.SendDTMF(r.Context(), req.ID, req.Digit); err != nil {
+		s.diagf("dtmf %s on %s by %s FAILED: %v", req.Digit, req.ID, c.Name, err)
+		msg := err.Error()
+		if strings.Contains(msg, "通话已结束") || strings.Contains(msg, "未接通") ||
+			strings.Contains(msg, "not active") {
+			writeErr(w, http.StatusConflict, msg)
+			return
+		}
+		writeErr(w, http.StatusBadGateway, msg)
+		return
+	}
+	s.diagf("dtmf %s on %s by %s ok", req.Digit, req.ID, c.Name)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 

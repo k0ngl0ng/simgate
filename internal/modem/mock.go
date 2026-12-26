@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"time"
 )
@@ -180,6 +181,23 @@ func (m *Mock) Hangup(ctx context.Context, id string) error {
 	cp := *c
 	m.mu.Unlock()
 	m.emit(Event{Type: "call.update", Call: &cp})
+	return nil
+}
+
+// SendDTMF accepts a tone for an active mock call.
+func (m *Mock) SendDTMF(ctx context.Context, id, digit string) error {
+	if len(digit) != 1 || !strings.Contains("0123456789*#", digit) {
+		return errors.New("mock: invalid DTMF digit")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := m.calls[id]
+	if c == nil || c.State == "ended" {
+		return ErrNotFound
+	}
+	if c.State != "active" {
+		return errors.New("mock: call is not active")
+	}
 	return nil
 }
 

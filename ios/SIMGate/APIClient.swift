@@ -174,6 +174,14 @@ final class APIClient: @unchecked Sendable {
         try await sendVoid(req)
     }
 
+    /// Play one DTMF keypad tone on an active call (IVR menus).
+    func sendDTMF(id: String, digit: String) async throws {
+        struct Body: Encodable { let id: String; let digit: String }
+        let body = try JSONEncoder().encode(Body(id: id, digit: digit))
+        let req = try makeRequest("api/v1/call/dtmf", method: "POST", body: body)
+        try await sendVoid(req)
+    }
+
     func audioOutRequest(callID: String) throws -> URLRequest {
         try makeRequest("api/v1/audio/out", query: ["call": callID])
     }

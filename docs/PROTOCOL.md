@@ -96,6 +96,7 @@ Authorization: Bearer <token>
 | `POST /api/v1/call/dial` `{"number":"10010"}` | 返回 `{"call":{...}}`，状态 `dialing` |
 | `POST /api/v1/call/answer` `{"id":"at-1"}` | 接听来电（`ATA`） |
 | `POST /api/v1/call/hangup` `{"id":"at-1"}` | 挂断（`ATH`），同时关闭该通话的音频会话 |
+| `POST /api/v1/call/dtmf` `{"id":"call-1","digit":"5"}` | 通话中按键音（IVR 菜单/客服电话）：`digit` 为 `0-9*#` 单个字符。e5 后端执行 `mmcli -o <call> --send-dtmf=<digit>`；通话未接通返回 `409`，已结束返回 `409 {"error":"通话已结束"}` |
 | `GET /api/v1/calls` | `{"calls":[...]}` 活动通话 |
 
 ### 客户端管理
@@ -105,7 +106,7 @@ Authorization: Bearer <token>
 
 ### 诊断
 
-`GET /api/v1/diag` → `{"now":"...","count":N,"lines":["HH:MM:SS.mmm …"]}`，返回最近 800 条内存日志：`call.update`/`sms.new` 事件、SSE 连接开关、各客户端的 `status` 轮询、`dial/answer/hangup` 结果与配对。用于排查「来电不响」：可判断设备是否发出 `ringing` 事件、App 是否还在轮询/保持 SSE。
+`GET /api/v1/diag` → `{"now":"...","count":N,"lines":["HH:MM:SS.mmm …"]}`，返回最近 800 条内存日志：`call.update`/`sms.new` 事件、SSE 连接开关、各客户端的 `status` 轮询、`dial/answer/hangup/dtmf` 结果与配对。用于排查「来电不响」：可判断设备是否发出 `ringing` 事件、App 是否还在轮询/保持 SSE。
 
 > 挂断/接听是幂等的：对已结束的通话调用 `hangup` 返回 `200 {"ok":true}`；`answer` 对已结束的通话返回 `502 {"error":"通话已结束"}`，对已接通通话返回成功。
 

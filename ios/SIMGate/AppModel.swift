@@ -43,6 +43,11 @@ final class AppModel: ObservableObject {
     @Published var baseURLText = "https://192.168.9.1:8443"
     @Published var keepAliveEnabled = true
     @Published var audioNotice: String?
+    @Published var dtmfError: String?
+    /// Background/locked incoming calls use the system CallKit UI when on;
+    /// otherwise the app's own ringtone + notification reminders are used and
+    /// tapping the notification opens the full-screen incoming screen.
+    @Published var useSystemCallUI = true
 
     let callAudio = CallAudio()
     private let ringer = Ringer()
@@ -73,6 +78,7 @@ final class AppModel: ObservableObject {
 
     private let historyKey = "simgate.history"
     private let keepAliveKey = "simgate.keepAlive"
+    private let systemCallUIKey = "simgate.callkit"
 
     // MARK: - Init / persistence
 
@@ -85,6 +91,15 @@ final class AppModel: ObservableObject {
             keepAliveEnabled = UserDefaults.standard.bool(forKey: "simgate.keepAlive")
         }
         keepAlive.enabled = keepAliveEnabled
+        if UserDefaults.standard.object(forKey: "simgate.callkit") != nil {
+            useSystemCallUI = UserDefaults.standard.bool(forKey: "simgate.callkit")
+        } else {
+            // Mainland-China region iPhones restrict CallKit VoIP reporting
+            // (it can be accepted yet never show the system incoming UI), so
+            // default those to the app's own ringtone/notification fallback.
+            let region = Locale.current.region?.identifier ?? ""
+            useSystemCallUI = region != "CN"
+        }
 
         if let base = Keychain.string("base"), let token = Keychain.string("token"),
            !base.isEmpty, !token.isEmpty {
@@ -350,6 +365,9 @@ final class AppModel: ObservableObject {
             return a.startedDate > b.startedDate
         }
         let newFocus = sorted.first
+        if focusCall?.id != newFocus?.id {
+            dtmfError = nil
+        }
         focusCall = newFocus
         callScreenPresented = newFocus != nil
 
@@ -401,13 +419,22 @@ final class AppModel: ObservableObject {
     /// ringtone). Falls back to the local ringtone + reminder notifications
     /// when CallKit cannot take the call.
     private func presentSystemIncoming(_ call: Call) {
-        if CallKitBridge.shared.reportIncoming(callID: call.id, number: call.number) {
+        if useSystemCallUI,
+           CallKitBridge.shared.reportIncoming(callID: call.id, number: call.number) {
             ringer.stop()
             Notifier.shared.cancelIncomingCall(call.id)
         } else {
-            ringer.start()
-            Notifier.shared.notifyIncomingCall(callID: call.id, number: call.number)
+            // CallKit disabled (e.g. mainland-China region phone where the
+            // system incoming UI does not appear) or refused synchronously:
+            // ring ourselves in the background and post reminder banners;
+            // tapping one opens the app's full-screen incoming screen.
+            presentLocalIncoming(call)
         }
+    }
+
+    private func presentLocalIncoming(_ call: Call) {
+        ringer.start()
+        Notifier.shared.notifyIncomingCall(callID: call.id, number: call.number)
     }
 
     /// CallKit refused the report asynchronously: fall back to the local
@@ -415,8 +442,7 @@ final class AppModel: ObservableObject {
     private func fallbackIncomingAlert(_ callID: String) {
         guard ringingCallID == callID, !isAppActive else { return }
         if let c = calls.first(where: { $0.id == callID }) ?? callInfoMap[callID] {
-            ringer.start()
-            Notifier.shared.notifyIncomingCall(callID: callID, number: c.number)
+            presentLocalIncoming(c)
         }
     }
 
@@ -548,6 +574,21 @@ final class AppModel: ObservableObject {
 
     func toggleSpeaker() {
         callAudio.setSpeaker(!callAudio.speakerOn)
+    }
+
+    /// Send one DTMF tone to the device for the active call.
+    func sendDTMF(_ digit: String, callID: String) {
+        guard let api else { return }
+        dtmfError = nil
+        Task {
+            do {
+                try await api.sendDTMF(id: callID, digit: digit)
+            } catch let e as APIError {
+                self.dtmfError = e.message
+            } catch {
+                self.dtmfError = "按键发送失败：\(Self.shortError(error))"
+            }
+        }
     }
 
     // MARK: - Call actions
@@ -751,6 +792,7 @@ final class AppModel: ObservableObject {
         audioCallID = nil
         audioUnavailableCallID = nil
         audioNotice = nil
+        dtmfError = nil
         knownSMSIDs = []
         smsInitialized = false
         connection = .connecting
@@ -770,6 +812,21 @@ final class AppModel: ObservableObject {
         } else {
             keepAlive.disable()
             keepAlive.enabled = false
+        }
+    }
+
+    func setSystemCallUI(_ on: Bool) {
+        useSystemCallUI = on
+        UserDefaults.standard.set(on, forKey: systemCallUIKey)
+        // A call already ringing in the background switches to the new style.
+        if !isAppActive, let id = ringingCallID,
+           let c = calls.first(where: { $0.id == id }) ?? callInfoMap[id] {
+            if on {
+                presentSystemIncoming(c)
+            } else {
+                CallKitBridge.shared.endCall(callID: id, reason: .answeredElsewhere)
+                presentLocalIncoming(c)
+            }
         }
     }
 

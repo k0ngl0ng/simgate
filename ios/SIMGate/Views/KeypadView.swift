@@ -14,6 +14,10 @@ struct KeypadView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                if let modem = model.status?.modem {
+                    ServiceBadge(modem: modem, color: Color(uiColor: .secondaryLabel))
+                        .padding(.top, 4)
+                }
                 Spacer(minLength: 8)
 
                 ZStack(alignment: .trailing) {
