@@ -544,12 +544,22 @@ func (a *e5Audio) recycle(reason string) {
 // read that produces nothing for e5TapStall means the tap wedged and is
 // recycled rather than surfaced as an error.
 func (a *e5Audio) Read(p []byte) (int, error) {
+	return a.ReadContext(context.Background(), p)
+}
+
+// ReadContext is Read bounded by the caller's context so a downlink HTTP
+// handler whose phone disconnected exits promptly instead of lingering in
+// the recycle loop and racing a newer /audio/out request for the taps.
+func (a *e5Audio) ReadContext(ctx context.Context, p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
 	const stall = 1500 * time.Millisecond
 	missing := 0
 	for {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
 		if len(a.buf) > 0 {
 			n := copy(p, a.buf)
 			a.buf = a.buf[n:]
@@ -572,6 +582,8 @@ func (a *e5Audio) Read(p []byte) (int, error) {
 			select {
 			case <-a.closed:
 				return 0, io.EOF
+			case <-ctx.Done():
+				return 0, ctx.Err()
 			case <-time.After(50 * time.Millisecond):
 				continue
 			}
@@ -594,15 +606,23 @@ func (a *e5Audio) Read(p []byte) (int, error) {
 			return 0, io.EOF
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
 			a.logf("Read: %v after %.2fs rec run (total %dB)", err, down.age(), a.readBytes)
 			if os.IsTimeout(err) {
 				a.recycle("downlink silent 1.5s")
 			} else {
 				a.recycle(fmt.Sprintf("downlink: %v", err))
 			}
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
 			select {
 			case <-a.closed:
 				return 0, io.EOF
+			case <-ctx.Done():
+				return 0, ctx.Err()
 			case <-time.After(100 * time.Millisecond):
 			}
 		}

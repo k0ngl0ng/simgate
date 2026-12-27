@@ -888,7 +888,15 @@ func (s *Server) handleAudioOut(w http.ResponseWriter, r *http.Request, c *Clien
 			return
 		default:
 		}
-		n, err := a.Read(buf)
+		var n int
+		var err error
+		if cr, ok := a.(interface {
+			ReadContext(context.Context, []byte) (int, error)
+		}); ok {
+			n, err = cr.ReadContext(r.Context(), buf)
+		} else {
+			n, err = a.Read(buf)
+		}
 		if n > 0 {
 			if first {
 				first = false
