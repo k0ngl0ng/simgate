@@ -215,10 +215,12 @@ https://192.168.9.1:8443/
 
 e5 后端 `GET /api/v1/info` 返回 `"audio": true`（检测到 `arecord/aplay/amixer` 时）与 `"https": "8443"`。
 
+> 设备端怎么装、怎么升级/回滚、换一台畅行60 怎么从零部署、固件升级后怎么恢复，见 [`DEVICE-DEPLOY.md`](DEVICE-DEPLOY.md)（配套脚本 `deploy/install-e5.sh`）。
+
 ### iPhone 通话音频（e5 通话桥）
 
 - 只有 **HTTPS 页面** 才能拿到麦克风（iOS Safari 安全上下文限制）；纯 HTTP 只能看状态/短信/拨号接听挂断。
-- 设备端 `e5_audio.go` 在通话进入 `active`（`e5-voice-native` 已拉起 voice 场景）后：保存并设置混音器（`S_VOICE_CAP_C SWITCH`=on、`S_VOICE_PCM_P SWITCH`=on、`Speaker Mute`=on、`Earpiece Mute`=on、`VBC ADC2 DG Set`=0,0）→ 起 `arecord -D hw:0,9`（下行）与 `aplay -D hw:0,18`（上行），参数 `-f S16_LE -r 8000 -c 1 -t raw -q --period-size=640 --buffer-size=1280`；挂断后停 taps 并恢复原混音器值。
+- 设备端 `e5_audio.go` 只在 `e5-voice-native` 报告语音场景就绪（`/run/e5-voice-audio/status.json`）时打开 PCM：**外呼**在 `ringing-out`（App 显示 alerting，可带回铃音/彩铃/忙音）与 `active` 打开；**来电**只在 `active` 后打开；`dialing` 阶段不提前开 taps（设备端最多等 6 秒，未就绪/tap 静默返回 HTTP 501，由 App 保留引擎重试）。打开前保存并设置混音器（`S_VOICE_CAP_C SWITCH`=on、`S_VOICE_PCM_P SWITCH`=on、`Speaker Mute`=on、`Earpiece Mute`=on、`VBC ADC2 DG Set`=0,0）→ 起 `arecord -D hw:0,9`（下行）与 `aplay -D hw:0,18`（上行），参数 `-f S16_LE -r 8000 -c 1 -t raw -q --period-size=640 --buffer-size=1280`；会话存续期间每 250 ms 校验三项静音控制，被厂商守护改回就重新置位（诊断日志 `guard: re-applied …`）；挂断后停 taps 并恢复原混音器值。
 - **DSP 很脆**：不要手动停 `e5-voice-audio` 或在非通话/场景未就绪时打开 `hw:0,9`/`hw:0,18`/`hw:0,5`，否则 `ipc->dsp_ready 0` + `Open hostless PCM: I/O error`，DSP 卡死只能 `reboot`。拨号→接听时 DSP 会从 NB 切 WB 重配场景，tap 若静默/写失败会自动「关开关→停 taps→300ms→重开」。
 - 通话期间设备本体喇叭/听筒被静音，声音只在 iPhone；挂断后恢复。
 - 来电时 PWA 会响铃（WebAudio 880 Hz 蜂鸣每 2.4 s 重复 + 振动 + 切到通话页）；页面在后台或 SSE 断开时靠 5 s 轮询 `status` 兜底，所以「添加到主屏幕」并保持页面/后台存活更可靠。
@@ -229,3 +231,5 @@ e5 后端 `GET /api/v1/info` 返回 `"audio": true`（检测到 `arecord/aplay/a
 ## 畅行60 刷机 / 升级 / 迁移恢复
 
 升级固件或给另一台畅行60部署时，按 [`CHANGXING60-RUNBOOK.md`](CHANGXING60-RUNBOOK.md) 的清单执行：升级前备份与哈希记录、升级后 SIMGate 恢复、OpenClash 重装、防火墙 `wan` 区与 DNS 死端口排查、验收命令。
+
+设备端本体（编译、上传、`deploy/install-e5.sh` 安装/回滚、换新机、固件升级后恢复）的具体命令见 [`DEVICE-DEPLOY.md`](DEVICE-DEPLOY.md)。
