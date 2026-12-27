@@ -745,7 +745,14 @@ final class AppModel: ObservableObject {
         // Report submitted: keep ringing locally and schedule a watchdog in
         // case the system never calls back (e.g. CallKit silently ignored).
         callKitPending.insert(call.id)
-        ringer.start()
+        // Do not start our own ringtone while CallKit is being asked: once
+        // the system accepts, its ringtone takes over and any local tone
+        // just causes an audible ~1s switch between two different
+        // ringtones. KeepAlive (never paused while ringing) keeps the app
+        // alive so the watchdog / failure callback can still fall back to
+        // the local ringtone + notifications if the system never answers.
+        ringer.stop()
+        Notifier.shared.cancelIncomingCall(call.id)
         // System-delivered backup: fires even if iOS suspends the app before
         // the CallKit callback/watchdog can run. Cancelled on acceptance or
         // replaced by the regular local reminders on fallback.
