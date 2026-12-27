@@ -4,6 +4,7 @@ import UIKit
 
 struct SettingsView: View {
     @EnvironmentObject var model: AppModel
+    @ObservedObject private var ringerState = RingerState.shared
     @State private var showUnpair = false
 
     var body: some View {
@@ -106,6 +107,7 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    infoRow("静音模式", ringerStateText)
                     Toggle("后台来电使用系统界面", isOn: Binding(
                         get: { model.useSystemCallUI },
                         set: { model.setSystemCallUI($0) }
@@ -123,7 +125,7 @@ struct SettingsView: View {
                 } header: {
                     Text("来电")
                 } footer: {
-                    Text("开启后，App 在后台或锁屏时通过系统来电界面（CallKit）全屏提醒并使用系统铃声；系统若拒绝或超时未响应，会自动回退为应用内铃声 + 重复通知，不会没有提醒。国行 iPhone 或受系统限制的机型可能不显示系统来电界面：如锁屏来电没有全屏界面，请关闭此项，改用应用内铃声 + 重复通知提醒，点击通知或回到 App 即显示全屏来电页。")
+                    Text("开启后，App 在后台或锁屏时通过系统来电界面（CallKit）全屏提醒并使用系统铃声；系统若拒绝或超时未响应，会自动回退为应用内铃声 + 重复通知，不会没有提醒。国行 iPhone 或受系统限制的机型可能不显示系统来电界面：如锁屏来电没有全屏界面，请关闭此项，改用应用内铃声 + 重复通知提醒，点击通知或回到 App 即显示全屏来电页。「静音模式」跟随系统静音开关（含操作按钮 / 控制中心静音）：开启时应用内铃声与后台兜底铃声只振动不响铃，与系统电话一致；检测不可用时按响铃处理。")
                 }
 
                 Section {
@@ -208,7 +210,12 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.2"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.3"
+    }
+
+    private var ringerStateText: String {
+        if !ringerState.available { return "无法检测（按响铃处理）" }
+        return ringerState.isMuted ? "开（来电仅振动）" : "关"
     }
 
     private var appBuild: String {

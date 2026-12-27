@@ -71,25 +71,31 @@ final class Notifier {
         return .default
     }
 
-    private func post(id: String, title: String, body: String) {
+    private func post(id: String, title: String, body: String, badge: Int? = nil) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
         content.sound = alertSound()
+        if let badge, badge >= 0 {
+            // Keeps the app icon badge in sync when the notification is shown
+            // while the app itself is suspended in the background.
+            content.badge = NSNumber(value: badge)
+        }
         let req = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
 
-    func notifySMS(_ sms: SMS, name: String? = nil) {
+    func notifySMS(_ sms: SMS, name: String? = nil, badge: Int? = nil) {
         guard sms.dir == "in" else { return }
         let preview = sms.text.count > 120 ? String(sms.text.prefix(120)) + "…" : sms.text
         let who: String
         if let name, !name.isEmpty { who = name } else { who = sms.peer }
-        post(id: "sms-\(sms.id)", title: "信息 · \(who)", body: preview)
+        post(id: "sms-\(sms.id)", title: "信息 · \(who)", body: preview, badge: badge)
     }
 
-    func notifyMissedCall(number: String, callerName: String? = nil) {
-        post(id: "missed-\(UUID().uuidString)", title: "未接来电", body: Self.callerBody(number: number, callerName: callerName))
+    func notifyMissedCall(number: String, callerName: String? = nil, badge: Int? = nil) {
+        post(id: "missed-\(UUID().uuidString)", title: "未接来电",
+             body: Self.callerBody(number: number, callerName: callerName), badge: badge)
     }
 
     /// "张三 · 138…" when the caller is in Contacts, otherwise just the number.
@@ -108,13 +114,16 @@ final class Notifier {
     /// even if iOS suspends the app right after the ring event arrived.
     private static let incomingDelays: [Double] = [0.1, 6.0, 12.0, 18.0]
 
-    func notifyIncomingCall(callID: String, number: String, callerName: String? = nil) {
+    func notifyIncomingCall(callID: String, number: String, callerName: String? = nil, badge: Int? = nil) {
         let body = Self.callerBody(number: number, callerName: callerName)
         for (idx, delay) in Self.incomingDelays.enumerated() {
             let content = UNMutableNotificationContent()
             content.title = "来电"
             content.body = body
             content.sound = alertSound()
+            if let badge, badge >= 0 {
+                content.badge = NSNumber(value: badge)
+            }
             let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(0.1, delay), repeats: false)
             let req = UNNotificationRequest(identifier: "call-\(callID)-\(idx)", content: content, trigger: trigger)
             UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)

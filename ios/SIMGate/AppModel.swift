@@ -3,6 +3,7 @@ import SwiftUI
 import AVFoundation
 import UIKit
 import Contacts
+import UserNotifications
 
 enum ConnectionState: Equatable {
     case connecting
@@ -71,6 +72,13 @@ final class AppModel: ObservableObject {
     /// from a contact card or the `simgate://sms` deep link.
     @Published var selectedTab: AppTab = .recents
     @Published var pendingSMS: PendingSMS?
+    /// Local unread counters that drive the app icon badge and the tab badges:
+    /// incoming SMS not yet opened in their conversation, and missed incoming
+    /// calls not yet seen in Recents. The device API has no mark-read endpoint,
+    /// so the acknowledged IDs are stored on this phone.
+    @Published var unreadSMSCount = 0
+    @Published var unseenMissedCount = 0
+    var badgeCount: Int { unreadSMSCount + unseenMissedCount }
 
     let callAudio = CallAudio()
     private let ringer = Ringer()
@@ -103,11 +111,21 @@ final class AppModel: ObservableObject {
     private var callKitWatchdogs: [String: Task<Void, Never>] = [:]
     private var booted = false
 
+    // Badge bookkeeping: IDs of SMS / missed calls already seen on this phone.
+    private var ackedSMSIDs: Set<String> = []
+    private var ackedMissedIDs: Set<String> = []
+    /// Incoming SMS for this conversation are auto-acknowledged while it is
+    /// actually on screen and the app is active.
+    private var visibleSMSPeer: String?
+    private var needsSMSBaseline = false
+
     // Contacts bookkeeping
     private var contactNames: [String: String] = [:]
     private var contactsFetched = false
 
     private let historyKey = "simgate.history"
+    private let ackedSMSKey = "simgate.ackedSMS"
+    private let ackedMissedKey = "simgate.ackedMissed"
     private let keepAliveKey = "simgate.keepAlive"
     private let batterySaverKey = "simgate.batterySaver"
     private let ringtoneKey = "simgate.ringtone"
@@ -120,6 +138,22 @@ final class AppModel: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: "simgate.history"),
            let list = try? JSONDecoder().decode([HistoryEntry].self, from: data) {
             history = list
+        }
+        // Unread state is tracked locally (see unreadSMSCount / unseenMissedCount).
+        if let ids = UserDefaults.standard.stringArray(forKey: ackedSMSKey) {
+            ackedSMSIDs = Set(ids)
+        } else {
+            // First launch with badges: treat SMS already on the device as seen
+            // so old conversations do not flood the badge.
+            needsSMSBaseline = true
+        }
+        if let ids = UserDefaults.standard.stringArray(forKey: ackedMissedKey) {
+            ackedMissedIDs = Set(ids)
+        } else {
+            // Upgrade from a version without badges: the existing Recents list
+            // has already been visible, so do not count its missed calls.
+            ackedMissedIDs = Set(history.filter { $0.outcome == "missed" }.map { $0.id })
+            UserDefaults.standard.set(Array(ackedMissedIDs), forKey: ackedMissedKey)
         }
         if UserDefaults.standard.object(forKey: "simgate.keepAlive") != nil {
             keepAliveEnabled = UserDefaults.standard.bool(forKey: "simgate.keepAlive")
@@ -168,6 +202,7 @@ final class AppModel: ObservableObject {
         CallKitBridge.shared.onReportFailed = { [weak self] id, message in
             Task { @MainActor in self?.systemIncomingFailed(id, message: message) }
         }
+        recomputeBadge()
     }
 
     private func saveHistory() {
@@ -425,6 +460,14 @@ final class AppModel: ObservableObject {
             smsInitialized = true
             knownSMSIDs = Set(list.map { $0.id })
             sms = list.sorted { $0.date > $1.date }
+            if needsSMSBaseline {
+                needsSMSBaseline = false
+                for m in list where m.dir == "in" {
+                    ackedSMSIDs.insert(m.id)
+                }
+                saveAckedSMS()
+            }
+            recomputeBadge()
             return
         }
         for m in list where !knownSMSIDs.contains(m.id) {
@@ -445,8 +488,90 @@ final class AppModel: ObservableObject {
         sms.append(m)
         sms.sort { $0.date > $1.date }
         if m.dir == "in" {
-            Notifier.shared.notifySMS(m, name: displayName(for: m.peer))
+            // If the user is looking at this very conversation, it is read
+            // immediately; otherwise it counts toward the unread badge.
+            if visibleSMSPeer == m.peer,
+               UIApplication.shared.applicationState == .active,
+               !callScreenPresented {
+                ackedSMSIDs.insert(m.id)
+                saveAckedSMS()
+            }
+            recomputeBadge()
+            Notifier.shared.notifySMS(m, name: displayName(for: m.peer), badge: badgeCount)
         }
+    }
+
+    // MARK: - Unread badges
+
+    private func saveAckedSMS() {
+        UserDefaults.standard.set(Array(ackedSMSIDs), forKey: ackedSMSKey)
+    }
+
+    private func saveAckedMissed() {
+        UserDefaults.standard.set(Array(ackedMissedIDs), forKey: ackedMissedKey)
+    }
+
+    /// Recompute the unread counters from the acknowledged-ID sets and push
+    /// the combined count to the home-screen badge.
+    private func recomputeBadge() {
+        guard paired else {
+            unreadSMSCount = 0
+            unseenMissedCount = 0
+            applyBadge(0)
+            return
+        }
+        let unreadSMS = sms.filter {
+            $0.dir == "in" && $0.read != true && !ackedSMSIDs.contains($0.id)
+        }.count
+        let unseenMissed = history.filter {
+            $0.outcome == "missed" && !ackedMissedIDs.contains($0.id)
+        }.count
+        if unreadSMSCount != unreadSMS { unreadSMSCount = unreadSMS }
+        if unseenMissedCount != unseenMissed { unseenMissedCount = unseenMissed }
+        applyBadge(unreadSMS + unseenMissed)
+    }
+
+    private func applyBadge(_ n: Int) {
+        let count = max(0, n)
+        if #available(iOS 16.0, *) {
+            UNUserNotificationCenter.current().setBadgeCount(count, withCompletionHandler: nil)
+        } else {
+            UIApplication.shared.applicationIconBadgeNumber = count
+        }
+    }
+
+    /// ConversationView reports whether `peer`'s thread is actually visible
+    /// on screen in the foreground; opening it clears that thread's unread
+    /// SMS from the badge.
+    func conversationVisibilityChanged(peer: String, visible: Bool) {
+        if visible {
+            visibleSMSPeer = peer
+            markConversationRead(peer)
+        } else if visibleSMSPeer == peer {
+            visibleSMSPeer = nil
+        }
+    }
+
+    private func markConversationRead(_ peer: String) {
+        let ids = sms.filter {
+            $0.dir == "in" && $0.peer == peer && !ackedSMSIDs.contains($0.id)
+        }.map { $0.id }
+        guard !ids.isEmpty else { return }
+        ackedSMSIDs.formUnion(ids)
+        saveAckedSMS()
+        recomputeBadge()
+    }
+
+    /// RecentsView reports itself on screen in the foreground; seeing the
+    /// list clears the missed-call part of the badge.
+    func markMissedCallsSeen() {
+        let ids = history.filter {
+            $0.outcome == "missed" && !ackedMissedIDs.contains($0.id)
+        }.map { $0.id }
+        guard !ids.isEmpty else { return }
+        ackedMissedIDs.formUnion(ids)
+        saveAckedMissed()
+        recomputeBadge()
     }
 
     var smsThreads: [SMSThread] {
@@ -630,7 +755,8 @@ final class AppModel: ObservableObject {
         ringer.start()
         Notifier.shared.notifyIncomingCall(callID: call.id,
                                            number: call.number,
-                                           callerName: contactName(for: call.number))
+                                           callerName: contactName(for: call.number),
+                                           badge: badgeCount)
     }
 
     /// CallKit accepted the report: stop our own ringtone/notifications and
@@ -711,10 +837,12 @@ final class AppModel: ObservableObject {
             history.removeLast(history.count - 200)
         }
         saveHistory()
+        recomputeBadge()
 
         if outcome == "missed" && meta.dir == "in" && !isAppActive {
             Notifier.shared.notifyMissedCall(number: meta.number,
-                                             callerName: contactName(for: meta.number))
+                                             callerName: contactName(for: meta.number),
+                                             badge: badgeCount)
         }
         callInfoMap[call.id] = nil
         connectedForCall[call.id] = nil
@@ -1024,6 +1152,16 @@ final class AppModel: ObservableObject {
         connection = .connecting
         history = []
         saveHistory()
+        // Fresh pairing: start unread tracking from scratch.
+        ackedSMSIDs = []
+        ackedMissedIDs = []
+        visibleSMSPeer = nil
+        needsSMSBaseline = true
+        UserDefaults.standard.removeObject(forKey: ackedSMSKey)
+        UserDefaults.standard.removeObject(forKey: ackedMissedKey)
+        unreadSMSCount = 0
+        unseenMissedCount = 0
+        applyBadge(0)
         baseURLText = "https://192.168.9.1:8443"
     }
 

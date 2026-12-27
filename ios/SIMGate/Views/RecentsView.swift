@@ -2,6 +2,8 @@ import SwiftUI
 
 struct RecentsView: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var visible = false
 
     var body: some View {
         NavigationStack {
@@ -34,6 +36,31 @@ struct RecentsView: View {
                 }
             }
             .navigationTitle("最近通话")
+        }
+        .onAppear {
+            visible = true
+            if scenePhase == .active, model.selectedTab == .recents, !model.callScreenPresented {
+                model.markMissedCallsSeen()
+            }
+        }
+        .onDisappear { visible = false }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active, visible, model.selectedTab == .recents, !model.callScreenPresented {
+                model.markMissedCallsSeen()
+            }
+        }
+        .onChange(of: model.selectedTab) { tab in
+            if tab == .recents, scenePhase == .active, !model.callScreenPresented {
+                model.markMissedCallsSeen()
+            }
+        }
+        // A missed call while Recents is actually on screen is seen already.
+        .onChange(of: model.unseenMissedCount) { count in
+            guard count > 0, visible, scenePhase == .active,
+                  model.selectedTab == .recents, !model.callScreenPresented else { return }
+            DispatchQueue.main.async {
+                model.markMissedCallsSeen()
+            }
         }
     }
 }

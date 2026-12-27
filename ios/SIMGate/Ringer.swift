@@ -1,6 +1,8 @@
 import Foundation
 import AVFoundation
 import AudioToolbox
+import Combine
+import notify
 
 // MARK: - Sound choices
 
@@ -463,21 +465,98 @@ final class SoundPreview {
     }
 }
 
+// MARK: - System Ring/Silent state
+
+/// Tracks the physical Ring/Silent switch (and the Action-button / Control
+/// Centre "Silent mode", which is the same system state). iOS has no public
+/// API for this; SpringBoard publishes it as the Darwin notification
+/// `com.apple.springboard.ringerstate` (the state accessibility uses too).
+/// state 0 = silent, nonzero = ringing. If it cannot be read we assume
+/// ringing, which keeps the previous behaviour.
+final class RingerState: ObservableObject {
+    static let shared = RingerState()
+    static let didChangeNotification = Notification.Name("simgate.ringerStateDidChange")
+
+    @Published private(set) var isMuted = false
+    @Published private(set) var available = false
+
+    private var token: Int32 = NOTIFY_TOKEN_INVALID
+
+    private init() {
+        var t: Int32 = NOTIFY_TOKEN_INVALID
+        let status = notify_register_dispatch(
+            "com.apple.springboard.ringerstate", &t, .main
+        ) { [weak self] tok in
+            self?.update(from: tok)
+        }
+        guard status == NOTIFY_STATUS_OK, t != NOTIFY_TOKEN_INVALID else { return }
+        token = t
+        available = true
+        update(from: t)
+    }
+
+    private func update(from tok: Int32) {
+        var state: UInt64 = 1
+        guard notify_get_state(tok, &state) == NOTIFY_STATUS_OK else { return }
+        let muted = state == 0
+        if muted != isMuted {
+            isMuted = muted
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+        }
+    }
+
+    deinit {
+        if available { _ = notify_cancel(token) }
+    }
+}
+
 // MARK: - Incoming call ringtone + vibration
 
 /// Incoming-call ringtone + vibration. Uses a generated iOS-style ringtone so
 /// no bundled asset is needed, and works over the `.playback` category
 /// (audible even with the ringer switch off, like the system Phone app).
+/// Silent consistency: the audio session ignores the Ring/Silent switch, so
+/// the audio player is only driven while `RingerState` says the phone is not
+/// on silent; on silent we vibrate only (the same thing the system does).
 final class Ringer {
     private var player: AVAudioPlayer?
     private var vibrateTimer: Timer?
+    private var stateObserver: NSObjectProtocol?
     private(set) var isRinging = false
     var isPlaying: Bool { player?.isPlaying ?? false }
+
+    init() {
+        stateObserver = NotificationCenter.default.addObserver(
+            forName: RingerState.didChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.ringerStateChanged()
+        }
+    }
+
+    deinit {
+        if let o = stateObserver { NotificationCenter.default.removeObserver(o) }
+    }
 
     func start() {
         // Keep ringing if the player is already going; otherwise (re)build it,
         // e.g. after an audio interruption or when returning to foreground.
-        if isRinging, let p = player, p.isPlaying { return }
+        if isRinging {
+            if !RingerState.shared.isMuted, player?.isPlaying != true {
+                startAudio()
+            }
+            return
+        }
+        isRinging = true
+        if !RingerState.shared.isMuted { startAudio() }
+        // Even on silent, a call still vibrates (system behaviour).
+        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        vibrateTimer?.invalidate()
+        vibrateTimer = Timer.scheduledTimer(withTimeInterval: 1.8, repeats: true) { _ in
+            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+        }
+    }
+
+    private func startAudio() {
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
@@ -498,21 +577,36 @@ final class Ringer {
             player?.stop()
             player = p
         } catch {
-            // Even without audio output the vibration below still runs.
+            // Even without audio output the vibration still runs.
         }
-        guard !isRinging else { return }
-        isRinging = true
-        AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
-        vibrateTimer = Timer.scheduledTimer(withTimeInterval: 1.8, repeats: true) { _ in
-            AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+    }
+
+    private func stopAudio() {
+        // Only touch the shared session if this ringtone actually started it;
+        // on silent we never activated audio, and after CallKit accepts the
+        // session belongs to the system call UI.
+        guard player != nil else { return }
+        player?.stop()
+        player = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    /// The Ring/Silent switch was flipped while we are ringing: drop the
+    /// sound immediately on silent, or bring it back when the switch is off.
+    private func ringerStateChanged() {
+        guard isRinging else { return }
+        if RingerState.shared.isMuted {
+            stopAudio()
+        } else if player?.isPlaying != true {
+            startAudio()
         }
     }
 
     /// Restart with the newly selected ringtone while a call is ringing.
     func reload() {
         guard isRinging else { return }
-        stop()
-        start()
+        stopAudio()
+        if !RingerState.shared.isMuted { startAudio() }
     }
 
     func stop() {
@@ -520,9 +614,7 @@ final class Ringer {
         isRinging = false
         vibrateTimer?.invalidate()
         vibrateTimer = nil
-        player?.stop()
-        player = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        stopAudio()
     }
 
     static func silentWAV(seconds: Double = 1.0) -> Data {

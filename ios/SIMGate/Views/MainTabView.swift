@@ -41,6 +41,7 @@ struct MainTabView: View {
         TabView(selection: $model.selectedTab) {
             RecentsView()
                 .tabItem { Label("最近通话", systemImage: "clock") }
+                .badge(model.unseenMissedCount)
                 .tag(AppTab.recents)
             KeypadView()
                 .tabItem { Label("拨号键盘", systemImage: "circle.grid.3x3.fill") }
@@ -50,6 +51,7 @@ struct MainTabView: View {
                 .tag(AppTab.contacts)
             MessagesView()
                 .tabItem { Label("信息", systemImage: "message.fill") }
+                .badge(model.unreadSMSCount)
                 .tag(AppTab.messages)
             SettingsView()
                 .tabItem { Label("设置", systemImage: "gear") }

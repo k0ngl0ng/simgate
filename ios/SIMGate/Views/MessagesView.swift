@@ -131,6 +131,7 @@ struct ThreadRow: View {
 
 struct ConversationView: View {
     @EnvironmentObject var model: AppModel
+    @Environment(\.scenePhase) private var scenePhase
     let peer: String
     var autoFocus: Bool = false
     var initialDraft: String = ""
@@ -138,6 +139,7 @@ struct ConversationView: View {
     @State private var draft = ""
     @State private var sending = false
     @State private var sendError: String?
+    @State private var visible = false
     @FocusState private var inputFocused: Bool
 
     private var messages: [SMS] {
@@ -186,6 +188,10 @@ struct ConversationView: View {
                         inputFocused = true
                     }
                 }
+                visible = true
+                if scenePhase == .active, !model.callScreenPresented {
+                    model.conversationVisibilityChanged(peer: peer, visible: true)
+                }
             }
             .onChange(of: messages.count) { _ in
                 withAnimation(.easeOut(duration: 0.2)) {
@@ -201,6 +207,31 @@ struct ConversationView: View {
             }
         }
         .safeAreaInset(edge: .bottom) { inputBar }
+        // Opening (or returning to) this conversation clears its unread SMS
+        // from the badge; leaving the foreground stops auto-acknowledging.
+        .onDisappear {
+            visible = false
+            model.conversationVisibilityChanged(peer: peer, visible: false)
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active, visible, !model.callScreenPresented {
+                model.conversationVisibilityChanged(peer: peer, visible: true)
+            } else if phase != .active {
+                model.conversationVisibilityChanged(peer: peer, visible: false)
+            }
+        }
+        .onChange(of: model.callScreenPresented) { presented in
+            if presented {
+                model.conversationVisibilityChanged(peer: peer, visible: false)
+            } else if visible, scenePhase == .active {
+                model.conversationVisibilityChanged(peer: peer, visible: true)
+            }
+        }
+        .onChange(of: messages.count) { _ in
+            if visible, scenePhase == .active, !model.callScreenPresented {
+                model.conversationVisibilityChanged(peer: peer, visible: true)
+            }
+        }
         .navigationTitle(model.displayName(for: peer))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
