@@ -207,7 +207,7 @@ docs/                ARCHITECTURE.md / PROTOCOL.md / DEPLOY.md / CHANGXING60-RUN
 | Mock 后端、配对、短信、拨号控制、SSE、中继、PWA | ✅ 已实现并有单测/冒烟验证 |
 | AT 后端（文本模式 UCS2、CLCC 轮询） | ✅ 已实现，**待真机验证**（不同基带 AT 兼容性有差异） |
 | **E5 后端（长行 60 / e5root：mmcli + e5-sms）** | ✅ 真机验证：状态/短信收发/SSE/拨号/挂断 |
-| **E5 双向通话 PCM 桥（`hw:0,9`/`hw:0,18`）** | ✅ 真机验证：下行动 8k PCM、上行注入、挂断恢复混音器、DSP 保持 running；iPhone 实机效果待用户试听 |
+| **E5 双向通话 PCM 桥（`hw:0,9`/`hw:0,18`）** | ✅ 真机验证：下行动 8k PCM、上行注入、挂断恢复混音器、DSP 保持 running；iPhone 实机（17e / 17 Air，v0.8.1 build 27）复测通过：接通前回铃音/彩铃、免提、静音、通话音量均正常 |
 | **自带本地 CA + HTTPS（`:8443`）+ `/setup` 引导** | ✅ 已实现并在设备运行，`/ca.crt`、`/setup`、`/info` 正常 |
 | **PWA 双向语音 + 来电铃声/振动** | ✅ 已实现（HTTPS 下自动/手动开关音频；SSE + 5s 轮询兜底） |
 | 语音 PCM（arecord/aplay） | ✅ AT/Mock 后端沿用 |

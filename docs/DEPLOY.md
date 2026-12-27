@@ -222,7 +222,7 @@ e5 后端 `GET /api/v1/info` 返回 `"audio": true`（检测到 `arecord/aplay/a
 - **DSP 很脆**：不要手动停 `e5-voice-audio` 或在非通话/场景未就绪时打开 `hw:0,9`/`hw:0,18`/`hw:0,5`，否则 `ipc->dsp_ready 0` + `Open hostless PCM: I/O error`，DSP 卡死只能 `reboot`。拨号→接听时 DSP 会从 NB 切 WB 重配场景，tap 若静默/写失败会自动「关开关→停 taps→300ms→重开」。
 - 通话期间设备本体喇叭/听筒被静音，声音只在 iPhone；挂断后恢复。
 - 来电时 PWA 会响铃（WebAudio 880 Hz 蜂鸣每 2.4 s 重复 + 振动 + 切到通话页）；页面在后台或 SSE 断开时靠 5 s 轮询 `status` 兜底，所以「添加到主屏幕」并保持页面/后台存活更可靠。
-- 实测（PC 经 LAN，2026-12-26）：下行 6 s 收 93 KB 有效语音、上行写 15×1280 B 全 200、挂断后 `ps` 无残留 taps、混音器恢复、`e5-audio-dsp status` running。iPhone 实机双向通话待用户试听确认。
+- 实测（PC 经 LAN，2026-12-26）：下行 6 s 收 93 KB 有效语音、上行写 15×1280 B 全 200、挂断后 `ps` 无残留 taps、混音器恢复、`e5-audio-dsp status` running。iPhone 实机（17e / 17 Air，v0.8.1 build 27）复测通过：接通前回铃音、免提、静音、通话音量均正常。
 
 ---
 
