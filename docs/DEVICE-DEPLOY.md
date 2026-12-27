@@ -231,6 +231,6 @@ path ready dir=outgoing state=ringing-out (+0ms)
 - **`call_volume` 是 uci 配置项**：驱动读它并由厂商脚本生效；运行时控件 `VBC_VOLUME` 是只读的（`cset` 返回 `Operation not permitted`），别去改它。
 - **升级后先看 `uci show e5-audio`**：安装器保留 `/etc/config`，正常情况下不需要重设；若被固件重置，安装脚本会再写一次。
 - **备份 tar 含敏感信息**（`state.json`、`ca.key`、全量 `/etc/config` 含 OpenClash 订阅）：只留在设备 `/etc/e5/`，**不要提交仓库**。
-- **磁盘**：备份 tar 约 3 MB（`/etc/simgate` 里若残留旧的 `simgated.bak.*` 会涨到 13 MB 左右，部署脚本不产生这类文件，属于早期手工部署遗留，可删）。
+- **磁盘**：备份 tar 约 6.5 MB（含 12 MB 的 simgated 压缩后 + 全量 `/etc/config`）；`/etc/simgate` 里若残留早期手工部署的 `simgated.bak.old` / `simgated.bak.prev`（各约 8 MB）会涨到 13 MB 左右，删掉即可，部署脚本不产生这类文件。
 - **设备端 `sleep` 不支持小数**：写设备脚本别用 `sleep 0.5`。
 - **`/api/v1/diag` 有缓存**：查询时带个随机参数（`?nc=...`）+ `Cache-Control: no-cache`。

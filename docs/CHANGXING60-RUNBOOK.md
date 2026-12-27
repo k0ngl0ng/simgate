@@ -30,7 +30,7 @@
 
 | 文件 | 大小 | 内容 |
 |---|---|---|
-| `/etc/e5/simgate-backup.tar.gz` | 约 13 MB（2026-12-27 刷新；含 0.8.1 二进制；偏大是因为 `/etc/simgate` 里残留早期手工部署的 `simgated.bak.old` / `simgated.bak.prev` 两份旧二进制，删掉后约 3 MB） | `etc/config/` 全部、`etc/simgate/`（`state.json` + `tls/` CA 与证书）、`etc/sysupgrade.conf`、`etc/init.d/simgated`、`etc/rc.d/S95simgated`、`etc/rc.d/K10simgated`、`usr/bin/simgated` |
+| `/etc/e5/simgate-backup.tar.gz` | 约 6.5 MB（2026-12-28 刷新；含 0.8.1 二进制；`/etc/simgate` 已清理掉早期手工部署的 `simgated.bak.old` / `simgated.bak.prev`） | `etc/config/` 全部、`etc/simgate/`（`state.json` + `tls/` CA 与证书）、`etc/sysupgrade.conf`、`etc/init.d/simgated`、`etc/rc.d/S95simgated`、`etc/rc.d/K10simgated`、`usr/bin/simgated` |
 | `/etc/e5/openclash-backup.tar.gz` | 22.7 MB | `etc/openclash/`（内核 `core/clash_meta`、`config/kitty.yaml`、自定义规则等）、`etc/config/openclash`、`etc/init.d/openclash` |
 
 > 注意：OpenClash 的 `/etc/openclash/clash` 软链是备份之后才补的，**不在 tar 里**；rootfs 侧的
