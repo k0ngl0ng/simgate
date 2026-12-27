@@ -524,6 +524,8 @@ final class Ringer {
     private var stateObserver: NSObjectProtocol?
     private(set) var isRinging = false
     var isPlaying: Bool { player?.isPlaying ?? false }
+    /// Diagnostic sink (forwarded to CallAudio's log in Settings).
+    var onDiag: ((String) -> Void)?
 
     init() {
         stateObserver = NotificationCenter.default.addObserver(
@@ -558,6 +560,7 @@ final class Ringer {
 
     private func startAudio() {
         let session = AVAudioSession.sharedInstance()
+        onDiag?("ringer.startAudio setCategory playback")
         do {
             try session.setCategory(.playback, mode: .default, options: [.mixWithOthers, .duckOthers])
             try session.setActive(true)
@@ -577,6 +580,7 @@ final class Ringer {
             player?.stop()
             player = p
         } catch {
+            onDiag?("ringer.startAudio failed: " + CallAudio.describe(error))
             // Even without audio output the vibration still runs.
         }
     }
@@ -587,6 +591,7 @@ final class Ringer {
         // stays alive across ringing (including after CallKit accepts), which
         // is what keeps the app from being suspended in the background.
         guard player != nil else { return }
+        onDiag?("ringer.stopAudio")
         player?.stop()
         player = nil
     }
@@ -651,10 +656,18 @@ final class Ringer {
 /// Personal/self-signed builds only — not something App Review would accept.
 final class KeepAlive {
     var enabled = false
+    /// When this returns non-nil a call / ringer owns the shared session:
+    /// `ensurePlaying()` must not reset the category to `.playback`, because
+    /// that stops the call's AVAudioEngine (both directions go silent while
+    /// the HTTP stream stays up).
+    var suppressReason: (() -> String?)?
+    /// Diagnostic sink (forwarded to CallAudio's log in Settings).
+    var onDiag: ((String) -> Void)?
     private var player: AVAudioPlayer?
     private var paused = false
     private var watchdog: Timer?
     private var interruptionObserver: NSObjectProtocol?
+    private var skipLogged = false
 
     /// Start (or restart) the silent loop and keep checking that iOS has not
     /// stopped or interrupted it behind our back.
@@ -665,10 +678,20 @@ final class KeepAlive {
     }
 
     /// Make sure the silent loop is actually playing. No-op while a call is in
-    /// progress (paused) or when the user turned keep-alive off.
+    /// progress (paused), while the ringer or call audio owns the session, or
+    /// when the user turned keep-alive off.
     func ensurePlaying() {
         guard enabled, !paused else { return }
-        if let p = player, p.isPlaying { return }
+        if let p = player, p.isPlaying { skipLogged = false; return }
+        if let why = suppressReason?() {
+            if !skipLogged {
+                skipLogged = true
+                onDiag?("keepAlive restart skipped: \(why)")
+            }
+            return
+        }
+        skipLogged = false
+        onDiag?("keepAlive restart silent loop (session cat=\(AVAudioSession.sharedInstance().category.rawValue))")
         player?.stop()
         player = nil
         let session = AVAudioSession.sharedInstance()
@@ -682,6 +705,7 @@ final class KeepAlive {
             p.play()
             player = p
         } catch {
+            onDiag?("keepAlive restart failed: " + CallAudio.describe(error))
             player = nil
         }
     }
@@ -709,12 +733,14 @@ final class KeepAlive {
     func pause() {
         guard !paused else { return }
         paused = true
+        onDiag?("keepAlive.pause")
         player?.pause()
     }
 
     func resume() {
         guard enabled else { return }
         paused = false
+        onDiag?("keepAlive.resume")
         ensurePlaying()
     }
 

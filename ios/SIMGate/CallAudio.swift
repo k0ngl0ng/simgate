@@ -75,6 +75,96 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private var dlStatAt = Date()
     private var dlFirstLogged = false
 
+    // Self-healing / diagnostics state
+    private var callKitOwned = false      // CallKit activated the session; never deactivate it
+    private var recoveryTimer: Timer?
+    private var engineObserver: NSObjectProtocol?
+    private var sessionObservers: [NSObjectProtocol] = []
+    private var recovering = false
+
+    override init() {
+        super.init()
+        let nc = NotificationCenter.default
+        sessionObservers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self else { return }
+            let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
+            let began = AVAudioSession.InterruptionType(rawValue: raw) == .began
+            let reason = note.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt ?? 0
+            let opt = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            Task { @MainActor in
+                self.note("interruption \(began ? "began" : "ended") reason=\(reason) opt=\(opt) streaming=\(self.isStreaming ? 1 : 0) eng=\(self.engine?.isRunning == true ? 1 : 0)")
+                if !began { self.recoveryTick() }
+            }
+        })
+        sessionObservers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self else { return }
+            let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
+            Task { @MainActor in
+                let route = AVAudioSession.sharedInstance().currentRoute
+                let outs = route.outputs.map { "\($0.portType.rawValue)/\($0.portName)" }.joined(separator: ",")
+                let ins = route.inputs.map { "\($0.portType.rawValue)/\($0.portName)" }.joined(separator: ",")
+                self.note("route change reason=\(raw) out=[\(outs)] in=[\(ins)] streaming=\(self.isStreaming ? 1 : 0) eng=\(self.engine?.isRunning == true ? 1 : 0)")
+                if self.isStreaming { self.recoveryTick() }
+            }
+        })
+        sessionObservers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in
+                self.note("media services reset")
+                self.teardownEngineOnly()
+                self.recoveryTick()
+            }
+        })
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in self.recoveryTick() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        recoveryTimer = t
+    }
+
+    deinit {
+        recoveryTimer?.invalidate()
+        if let o = engineObserver { NotificationCenter.default.removeObserver(o) }
+        for o in sessionObservers { NotificationCenter.default.removeObserver(o) }
+    }
+
+    // MARK: - Engine watchdog
+
+    /// While a downlink is streaming the engine must be running. iOS stops an
+    /// AVAudioEngine on interruptions / configuration changes without telling
+    /// us, leaving the HTTP stream alive but silent in both directions; rebuild
+    /// the engine in place (keeping the stream) when that is detected.
+    @MainActor
+    private func recoveryTick() {
+        guard isStreaming, !recovering else { return }
+        if engine == nil || !(engine?.isRunning ?? false) {
+            recoverEngine(reason: "engine stopped while streaming")
+            return
+        }
+        if let p = player, !p.isPlaying {
+            note("player not playing while streaming; play()")
+            p.play()
+        }
+    }
+
+    @MainActor
+    private func recoverEngine(reason: String) {
+        guard isStreaming, !recovering else { return }
+        recovering = true
+        defer { recovering = false }
+        note("recover engine: \(reason) (eng=\(engine?.isRunning == true ? 1 : 0) play=\(player?.isPlaying == true ? 1 : 0) session=\(Self.sessionSummary()))")
+        teardownEngineOnly()
+        do {
+            try configureSession()
+            try startEngine()
+            note("recover ok: eng=\(engine?.isRunning == true ? 1 : 0) play=\(player?.isPlaying == true ? 1 : 0)")
+        } catch {
+            let message = (error as? AudioStageError)?.errorDescription ?? Self.describe(error)
+            note("recover failed: \(message) — will retry")
+        }
+    }
+
     // MARK: - Diagnostics
 
     @MainActor
@@ -156,13 +246,25 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             note("callkit audio active=\(active ? 1 : 0)")
             if !active { callKitManaged = false }
         }
+        callKitOwned = callKitManaged
 
         do {
+            let s = AVAudioSession.sharedInstance()
             if engine == nil || !(engine?.isRunning ?? false) {
                 if engine != nil || isRunning {
                     note("prewarmed engine no longer running; rebuilding")
                 }
-                if !callKitManaged {
+                // CallKit already activated the session, but only skip our own
+                // setup while the session still carries the voice category:
+                // anything that switched it back to .playback (ringer /
+                // keep-alive) must be undone or the engine runs without a mic.
+                if callKitManaged, s.category == .playAndRecord, s.mode == .voiceChat {
+                    note("callkit session kept: " + Self.sessionSummary(s))
+                    try? s.setActive(true)
+                } else {
+                    if callKitManaged {
+                        note("callkit session was: " + Self.sessionSummary(s) + " — reconfiguring")
+                    }
                     try configureSession()
                 }
                 try startEngine()
@@ -173,7 +275,6 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
                 // the engine stop (configuration change) and leave the call
                 // silent even though HTTP streaming is up.
                 if !callKitManaged {
-                    let s = AVAudioSession.sharedInstance()
                     if s.category != .playAndRecord || s.mode != .voiceChat {
                         note("session changed since prewarm; reconfiguring")
                         try configureSession()
@@ -192,6 +293,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
                 player?.play()
                 note("reuse prewarmed engine (player playing=\(player?.isPlaying == true ? 1 : 0))")
             }
+            note("downlink GET call=\(callID)")
             startDownlink(api: api, callID: callID)
             // The device waits up to ~3 s for the vendor voice scene to become
             // active before opening the PCM taps, so stay here until the
@@ -228,6 +330,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         note("stop")
         stopInternal()
         errorText = nil
+        callKitOwned = false
     }
 
     /// Start the voice session and engine ahead of time so an outgoing call
@@ -293,9 +396,14 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         downLock.unlock()
     }
 
+    /// Tear the engine down without touching the shared audio session.
     @MainActor
-    private func stopEngine() {
+    private func teardownEngineOnly() {
         isRunning = false
+        if let o = engineObserver {
+            NotificationCenter.default.removeObserver(o)
+            engineObserver = nil
+        }
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
         }
@@ -307,8 +415,13 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         micLock.lock()
         micSamples.removeAll(keepingCapacity: false)
         micLock.unlock()
+    }
+
+    @MainActor
+    private func stopEngine() {
+        teardownEngineOnly()
         let session = AVAudioSession.sharedInstance()
-        if session.category.rawValue == AVAudioSession.Category.playAndRecord.rawValue {
+        if !callKitOwned, session.category.rawValue == AVAudioSession.Category.playAndRecord.rawValue {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
@@ -391,6 +504,19 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         player.play()
         self.engine = engine
         self.player = player
+        if let old = engineObserver {
+            NotificationCenter.default.removeObserver(old)
+            engineObserver = nil
+        }
+        engineObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self, weak engine] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.note("engine config change (running=\(engine?.isRunning == true ? 1 : 0) streaming=\(self.isStreaming ? 1 : 0))")
+                self.recoveryTick()
+            }
+        }
         micLock.lock()
         micSamples.removeAll(keepingCapacity: true)
         micPeak = 0
@@ -557,7 +683,16 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         if now.timeIntervalSince(dlStatAt) >= 2.0 {
             let eng = engine?.isRunning == true ? 1 : 0
             let ply = player?.isPlaying == true ? 1 : 0
-            statLine = "dl \(dlBytes)B/\(dlChunks)ch pending=\(pendingDownFrames)f peak=\(dlPeak) eng=\(eng) play=\(ply)"
+            let s = AVAudioSession.sharedInstance()
+            let route = s.currentRoute.outputs.first?.portType.rawValue ?? "-"
+            let cat: String
+            switch s.category {
+            case .playAndRecord: cat = "par"
+            case .playback: cat = "pb"
+            case .record: cat = "rec"
+            default: cat = s.category.rawValue
+            }
+            statLine = "dl \(dlBytes)B/\(dlChunks)ch pending=\(pendingDownFrames)f peak=\(dlPeak) eng=\(eng) play=\(ply) sr=\(Int(s.sampleRate)) route=\(route) cat=\(cat)"
             dlStatAt = now
             dlPeak = 0
         }

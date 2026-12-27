@@ -1,6 +1,7 @@
 package modem
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,59 @@ import (
 	"syscall"
 	"time"
 )
+
+// AudioDebugf, when set by the server to its diagnostic ring, records voice
+// path events: session open/close, tap spawns and exits, arecord/aplay stderr,
+// recycle reasons and PCM throughput. Left nil (no logging) by tests.
+var AudioDebugf func(format string, args ...any)
+
+func audioDebugf(format string, args ...any) {
+	if f := AudioDebugf; f != nil {
+		f(format, args...)
+	}
+}
+
+// lineWriter forwards a child process's stderr to the diagnostic log, one
+// line at a time (arecord/aplay report ALSA failures such as "Device or
+// resource busy" / "Input/output error" there and exit).
+type lineWriter struct {
+	mu     sync.Mutex
+	prefix string
+	buf    []byte
+}
+
+func (l *lineWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	l.buf = append(l.buf, p...)
+	for {
+		i := bytes.IndexByte(l.buf, '\n')
+		if i < 0 {
+			break
+		}
+		line := strings.TrimSpace(string(l.buf[:i]))
+		l.buf = l.buf[i+1:]
+		if line != "" {
+			audioDebugf("%s stderr: %s", l.prefix, line)
+		}
+	}
+	if len(l.buf) > 512 {
+		l.buf = l.buf[len(l.buf)-512:]
+	}
+	l.mu.Unlock()
+	return len(p), nil
+}
+
+var audioSeq struct {
+	sync.Mutex
+	n uint64
+}
+
+func nextAudioID() uint64 {
+	audioSeq.Lock()
+	defer audioSeq.Unlock()
+	audioSeq.n++
+	return audioSeq.n
+}
 
 // Call audio on the Changxing-60 / E5 platform.
 //
@@ -133,15 +187,33 @@ func amixerSet(name, value string) error {
 
 // tapProc is one arecord/aplay child bound to a voice PCM front-end.
 type tapProc struct {
-	cmd    *exec.Cmd
-	in     io.WriteCloser // aplay only
-	out    io.ReadCloser  // arecord only
-	exited chan struct{}
+	cmd     *exec.Cmd
+	in      io.WriteCloser // aplay only
+	out     io.ReadCloser  // arecord only
+	exited  chan struct{}
+	tag     string
+	started time.Time
+}
+
+// age is how long the tap has been running (0 when nil).
+func (t *tapProc) age() float64 {
+	if t == nil {
+		return 0
+	}
+	return time.Since(t.started).Seconds()
 }
 
 func (t *tapProc) stop() {
 	if t == nil {
 		return
+	}
+	// Close our end of the pipe first: the child sees EOF/SIGPIPE on its next
+	// read/write instead of blocking forever on a full pipe.
+	if t.in != nil {
+		_ = t.in.Close()
+	}
+	if t.out != nil {
+		_ = t.out.Close()
 	}
 	if t.cmd != nil && t.cmd.Process != nil {
 		select {
@@ -154,16 +226,15 @@ func (t *tapProc) stop() {
 			case <-t.exited:
 			case <-time.After(600 * time.Millisecond):
 				_ = t.cmd.Process.Kill()
-				<-t.exited
+				select {
+				case <-t.exited:
+				case <-time.After(1500 * time.Millisecond):
+					audioDebugf("%s pid=%d still not reaped after SIGKILL", t.tag, t.cmd.Process.Pid)
+				}
 			}
 		}
 	}
-	if t.in != nil {
-		_ = t.in.Close()
-	}
-	if t.out != nil {
-		_ = t.out.Close()
-	}
+	audioDebugf("%s stopped (ran %.2fs)", t.tag, t.age())
 }
 
 func startArecord() (*tapProc, error) {
@@ -176,10 +247,13 @@ func startArecord() (*tapProc, error) {
 	if err != nil {
 		return nil, fmt.Errorf("arecord pipe: %w", err)
 	}
+	cmd.Stderr = &lineWriter{prefix: "arecord"}
 	if err := cmd.Start(); err != nil {
+		audioDebugf("arecord start failed: %v", err)
 		return nil, fmt.Errorf("arecord start: %w", err)
 	}
-	t := &tapProc{cmd: cmd, out: stdout, exited: make(chan struct{})}
+	t := &tapProc{cmd: cmd, out: stdout, exited: make(chan struct{}), tag: "arecord", started: time.Now()}
+	audioDebugf("arecord started pid=%d dev=%s", cmd.Process.Pid, e5DownDev)
 	go func() { _ = cmd.Wait(); close(t.exited) }()
 	return t, nil
 }
@@ -194,10 +268,13 @@ func startAplay() (*tapProc, error) {
 	if err != nil {
 		return nil, fmt.Errorf("aplay pipe: %w", err)
 	}
+	cmd.Stderr = &lineWriter{prefix: "aplay"}
 	if err := cmd.Start(); err != nil {
+		audioDebugf("aplay start failed: %v", err)
 		return nil, fmt.Errorf("aplay start: %w", err)
 	}
-	t := &tapProc{cmd: cmd, in: stdin, exited: make(chan struct{})}
+	t := &tapProc{cmd: cmd, in: stdin, exited: make(chan struct{}), tag: "aplay", started: time.Now()}
+	audioDebugf("aplay started pid=%d dev=%s", cmd.Process.Pid, e5UpDev)
 	go func() { _ = cmd.Wait(); close(t.exited) }()
 	return t, nil
 }
@@ -205,41 +282,60 @@ func startAplay() (*tapProc, error) {
 // e5Audio is an AudioSession: Read yields downlink PCM from the modem, Write
 // injects uplink PCM to the modem.
 type e5Audio struct {
-	voiceMu sync.Mutex
-	mu      sync.Mutex
-	down    *tapProc
-	up      *tapProc
-	saved   map[string]string
-	closed  chan struct{}
-	once    sync.Once
-	buf     []byte
-	scratch []byte
-	lastRec time.Time
-	stalls  int
+	id        uint64
+	openedAt  time.Time
+	callID    string
+	voiceMu   sync.Mutex
+	mu        sync.Mutex
+	down      *tapProc
+	up        *tapProc
+	saved     map[string]string
+	closed    chan struct{}
+	once      sync.Once
+	buf       []byte
+	scratch   []byte
+	lastRec   time.Time
+	stalls    int
+	readBytes int64
+	writeBytes int64
+	firstRead bool
+	firstWrite bool
+	lastReadAt time.Time
+}
+
+func (a *e5Audio) logf(format string, args ...any) {
+	audioDebugf("audio#%d call=%s "+format, append([]any{a.id, a.callID}, args...)...)
 }
 
 func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error) {
 	// Wait briefly for the vendor voice scene: the call may have just turned
 	// active and e5-voice-native applies the DSP profile at that moment.
+	t0 := time.Now()
+	id := nextAudioID()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if st, err := readE5VoiceState(); err == nil && st.Active {
+			audioDebugf("audio#%d call=%s voice scene active (+%dms)", id, callID, time.Since(t0).Milliseconds())
 			break
 		}
 		if time.Now().After(deadline) {
+			audioDebugf("audio#%d call=%s voice scene NOT active after %dms", id, callID, time.Since(t0).Milliseconds())
 			return nil, fmt.Errorf("%w: 通话尚未接通（语音场景未激活）", ErrNoAudio)
 		}
 		select {
 		case <-ctx.Done():
+			audioDebugf("audio#%d call=%s cancelled while waiting voice scene (+%dms): %v", id, callID, time.Since(t0).Milliseconds(), ctx.Err())
 			return nil, ctx.Err()
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
-	a := &e5Audio{saved: map[string]string{}, closed: make(chan struct{}), scratch: make([]byte, 4096)}
+	a := &e5Audio{id: id, callID: callID, openedAt: time.Now(), saved: map[string]string{}, closed: make(chan struct{}), scratch: make([]byte, 4096)}
 	if err := a.start(); err != nil {
+		a.logf("start failed (+%dms): %v", time.Since(t0).Milliseconds(), err)
 		a.Close()
 		return nil, err
 	}
+	a.logf("opened (+%dms)", time.Since(t0).Milliseconds())
 	return a, nil
 }
 
@@ -289,7 +385,11 @@ func (a *e5Audio) start() error {
 		}(m.name, m.value)
 	}
 	wg.Wait()
-	return a.spawnLocked()
+	if err := a.spawnLocked(); err != nil {
+		return err
+	}
+	a.logf("mixer saved=%v switches=on taps spawned", a.saved)
+	return nil
 }
 
 func (a *e5Audio) spawnLocked() error {
@@ -298,6 +398,7 @@ func (a *e5Audio) spawnLocked() error {
 	if a.down == nil {
 		d, err := startArecord()
 		if err != nil {
+			a.logf("spawn arecord failed: %v", err)
 			return err
 		}
 		a.down = d
@@ -305,6 +406,7 @@ func (a *e5Audio) spawnLocked() error {
 	if a.up == nil {
 		u, err := startAplay()
 		if err != nil {
+			a.logf("spawn aplay failed: %v", err)
 			return err
 		}
 		a.up = u
@@ -353,14 +455,18 @@ func (a *e5Audio) recycle(reason string) {
 	now := time.Now()
 	if now.Sub(a.lastRec) < 400*time.Millisecond {
 		a.mu.Unlock()
+		a.logf("recycle(%s) throttled", reason)
 		time.Sleep(200 * time.Millisecond)
 		return
 	}
 	a.lastRec = now
 	a.stalls++
+	stalls := a.stalls
 	down, up := a.down, a.up
 	a.down, a.up = nil, nil
 	a.mu.Unlock()
+	a.logf("recycle #%d: %s recAge=%.2fs playAge=%.2fs read=%dB write=%dB",
+		stalls, reason, down.age(), up.age(), a.readBytes, a.writeBytes)
 	if down != nil {
 		down.stop()
 	}
@@ -378,7 +484,11 @@ func (a *e5Audio) recycle(reason string) {
 	_ = amixerSet(e5MuteSpeaker, "on")
 	_ = amixerSet(e5MuteEarpiece, "on")
 	_ = amixerSet(e5MuteADCGain, "0,0")
-	_ = a.spawnLocked()
+	if err := a.spawnLocked(); err != nil {
+		a.logf("recycle respawn failed: %v", err)
+		return
+	}
+	a.logf("recycle respawned")
 }
 
 // Read returns downlink PCM. Silent data still flows while the call is up; a
@@ -406,6 +516,7 @@ func (a *e5Audio) Read(p []byte) (int, error) {
 			if a.down == nil && !a.isClosed() {
 				if d, err := startArecord(); err == nil {
 					a.down = d
+					a.logf("Read: respawned arecord")
 				}
 			}
 			down = a.down
@@ -424,6 +535,11 @@ func (a *e5Audio) Read(p []byte) (int, error) {
 		}
 		n, err := down.out.Read(a.scratch)
 		if n > 0 {
+			a.readBytes += int64(n)
+			if !a.firstRead {
+				a.firstRead = true
+				a.logf("first downlink PCM %dB after %.2fs (rec run %.2fs)", n, time.Since(a.openedAt).Seconds(), down.age())
+			}
 			a.buf = append(a.buf[:0], a.scratch[:n]...)
 			continue
 		}
@@ -431,8 +547,9 @@ func (a *e5Audio) Read(p []byte) (int, error) {
 			return 0, io.EOF
 		}
 		if err != nil {
+			a.logf("Read: %v after %.2fs rec run (total %dB)", err, down.age(), a.readBytes)
 			if os.IsTimeout(err) {
-				a.recycle("downlink silent")
+				a.recycle("downlink silent 1.5s")
 			} else {
 				a.recycle(fmt.Sprintf("downlink: %v", err))
 			}
@@ -462,6 +579,7 @@ func (a *e5Audio) Write(p []byte) (int, error) {
 			if u, err := startAplay(); err == nil {
 				a.up = u
 				up = u
+				a.logf("Write: respawned aplay")
 			}
 		}
 		a.mu.Unlock()
@@ -479,11 +597,17 @@ func (a *e5Audio) Write(p []byte) (int, error) {
 		n, err := up.in.Write(p[total:])
 		total += n
 		if err == nil {
+			a.writeBytes += int64(n)
+			if !a.firstWrite {
+				a.firstWrite = true
+				a.logf("first uplink PCM %dB", n)
+			}
 			continue
 		}
 		if a.isClosed() {
 			return total, io.ErrClosedPipe
 		}
+		a.logf("Write: %v after %.2fs play run (total %dB)", err, up.age(), a.writeBytes)
 		a.recycle(fmt.Sprintf("uplink: %v", err))
 	}
 	return total, nil
@@ -491,6 +615,8 @@ func (a *e5Audio) Write(p []byte) (int, error) {
 
 func (a *e5Audio) Close() error {
 	a.once.Do(func() {
+		t0 := time.Now()
+		a.logf("closing: read=%dB write=%dB stalls=%d", a.readBytes, a.writeBytes, a.stalls)
 		close(a.closed)
 		a.voiceMu.Lock()
 		defer a.voiceMu.Unlock()
@@ -505,6 +631,7 @@ func (a *e5Audio) Close() error {
 			up.stop()
 		}
 		a.restoreLocked()
+		a.logf("closed in %dms", time.Since(t0).Milliseconds())
 	})
 	return nil
 }

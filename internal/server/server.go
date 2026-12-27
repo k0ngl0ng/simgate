@@ -85,6 +85,8 @@ type Server struct {
 
 	audioMu sync.Mutex
 	audio   map[string]modem.AudioSession
+	inMu    sync.Mutex
+	inSeen  map[string]bool // call ids whose first uplink POST was logged
 
 	relayMu sync.Mutex
 	relay   string
@@ -117,8 +119,12 @@ func New(cfg Config, m modem.Modem) (*Server, error) {
 		mux:       http.NewServeMux(),
 		subs:      map[int]chan modem.Event{},
 		audio:     map[string]modem.AudioSession{},
+		inSeen:    map[string]bool{},
 		startedAt: time.Now(),
 	}
+	// Voice-path events (tap spawns/exits, ALSA stderr, recycles, session
+	// open/close) go into the same in-memory diagnostic ring as API events.
+	modem.AudioDebugf = s.diagf
 	if err := s.loadState(); err != nil {
 		return nil, err
 	}
@@ -450,6 +456,9 @@ func (s *Server) closeAudio(callID string) {
 		_ = a.Close()
 		delete(s.audio, callID)
 	}
+	s.inMu.Lock()
+	delete(s.inSeen, callID)
+	s.inMu.Unlock()
 }
 
 // ---------------------------------------------------------------- auth
@@ -812,13 +821,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, c *Client)
 
 // ---------------------------------------------------------------- audio
 
-func (s *Server) audioFor(callID string) (modem.AudioSession, error) {
+func (s *Server) audioFor(ctx context.Context, callID string) (modem.AudioSession, error) {
+	t0 := time.Now()
 	s.audioMu.Lock()
 	defer s.audioMu.Unlock()
+	if w := time.Since(t0); w > 150*time.Millisecond {
+		s.diagf("audio lock waited %dms call=%s", w.Milliseconds(), callID)
+	}
 	if a, ok := s.audio[callID]; ok {
 		return a, nil
 	}
-	a, err := s.modem.OpenAudio(context.Background(), callID)
+	a, err := s.modem.OpenAudio(ctx, callID)
 	if err != nil {
 		return nil, err
 	}
@@ -832,11 +845,25 @@ func (s *Server) handleAudioOut(w http.ResponseWriter, r *http.Request, c *Clien
 		writeErr(w, http.StatusBadRequest, "需要 call 参数")
 		return
 	}
-	a, err := s.audioFor(callID)
+	t0 := time.Now()
+	abort := make(chan struct{})
+	defer close(abort)
+	go func() {
+		select {
+		case <-abort:
+		case <-time.After(2 * time.Second):
+			s.diagf("audio/out call=%s by %s STILL WAITING for session after 2s", callID, c.Name)
+		}
+	}()
+	a, err := s.audioFor(r.Context(), callID)
 	if err != nil {
+		s.diagf("audio/out call=%s by %s OPEN FAILED after %dms: %v", callID, c.Name, time.Since(t0).Milliseconds(), err)
 		if errors.Is(err, modem.ErrNoAudio) || errors.Is(err, modem.ErrUnsupported) {
 			writeErr(w, http.StatusNotImplemented, err.Error())
 			return
+		}
+		if r.Context().Err() != nil {
+			return // caller went away while we were waiting; nobody to answer
 		}
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
@@ -848,6 +875,12 @@ func (s *Server) handleAudioOut(w http.ResponseWriter, r *http.Request, c *Clien
 	if fl != nil {
 		fl.Flush()
 	}
+	s.diagf("audio/out call=%s by %s 200 sent at +%dms", callID, c.Name, time.Since(t0).Milliseconds())
+	var total int64
+	first := true
+	defer func() {
+		s.diagf("audio/out call=%s by %s ended: sent=%dB over %dms", callID, c.Name, total, time.Since(t0).Milliseconds())
+	}()
 	buf := make([]byte, 640)
 	for {
 		select {
@@ -857,14 +890,21 @@ func (s *Server) handleAudioOut(w http.ResponseWriter, r *http.Request, c *Clien
 		}
 		n, err := a.Read(buf)
 		if n > 0 {
+			if first {
+				first = false
+				s.diagf("audio/out call=%s first pcm %dB at +%dms", callID, n, time.Since(t0).Milliseconds())
+			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
+				s.diagf("audio/out call=%s write failed: %v", callID, werr)
 				return
 			}
 			if fl != nil {
 				fl.Flush()
 			}
+			total += int64(n)
 		}
 		if err != nil {
+			s.diagf("audio/out call=%s Read ended: %v", callID, err)
 			return
 		}
 	}
@@ -876,21 +916,33 @@ func (s *Server) handleAudioIn(w http.ResponseWriter, r *http.Request, c *Client
 		writeErr(w, http.StatusBadRequest, "需要 call 参数")
 		return
 	}
-	a, err := s.audioFor(callID)
+	a, err := s.audioFor(r.Context(), callID)
 	if err != nil {
+		s.diagf("audio/in call=%s by %s OPEN FAILED: %v", callID, c.Name, err)
 		if errors.Is(err, modem.ErrNoAudio) || errors.Is(err, modem.ErrUnsupported) {
 			writeErr(w, http.StatusNotImplemented, err.Error())
+			return
+		}
+		if r.Context().Err() != nil {
 			return
 		}
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}
 	defer r.Body.Close()
+	s.inMu.Lock()
+	firstPost := !s.inSeen[callID]
+	s.inSeen[callID] = true
+	s.inMu.Unlock()
+	if firstPost {
+		s.diagf("audio/in call=%s by %s first POST", callID, c.Name)
+	}
 	buf := make([]byte, 640)
 	for {
 		n, rerr := r.Body.Read(buf)
 		if n > 0 {
 			if _, werr := a.Write(buf[:n]); werr != nil {
+				s.diagf("audio/in call=%s by %s WRITE FAILED after %dB: %v", callID, c.Name, n, werr)
 				writeErr(w, http.StatusBadGateway, werr.Error())
 				return
 			}

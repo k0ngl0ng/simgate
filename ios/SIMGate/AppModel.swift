@@ -202,7 +202,31 @@ final class AppModel: ObservableObject {
         CallKitBridge.shared.onReportFailed = { [weak self] id, message in
             Task { @MainActor in self?.systemIncomingFailed(id, message: message) }
         }
+        // Audio coordination diagnostics + keep-alive guard: the silent
+        // keep-alive loop must never reset the shared session to .playback
+        // while a call or the ringer owns it (that stops the call engine and
+        // leaves the call silent in both directions).
+        keepAlive.suppressReason = { [weak self] in
+            guard let self else { return nil }
+            return MainActor.assumeIsolated { self.keepAliveSuppressionReason() }
+        }
+        keepAlive.onDiag = { [weak self] text in
+            Task { @MainActor in self?.callAudio.note(text) }
+        }
+        ringer.onDiag = { [weak self] text in
+            Task { @MainActor in self?.callAudio.note(text) }
+        }
         recomputeBadge()
+    }
+
+    /// Why the keep-alive silent loop must not touch the audio session now
+    /// (nil = it may restart the loop normally).
+    private func keepAliveSuppressionReason() -> String? {
+        if audioCallID != nil || callAudio.isStreaming || callAudio.isRunning {
+            return "call audio active (audioCallID=\(audioCallID ?? "-"))"
+        }
+        if ringingCallID != nil { return "ringing" }
+        return nil
     }
 
     private func saveHistory() {
