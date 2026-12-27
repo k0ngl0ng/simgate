@@ -727,17 +727,17 @@ final class AppModel: ObservableObject {
             }
         }
 
-        // Audio lifecycle: only for the focused call once it is active.
+        // Audio lifecycle: the focused active call, and an outgoing call
+        // that is still dialing/ringing so the carrier's early media
+        // (ringback, colour ring-back tone, or the busy / switched-off
+        // prompt) is streamed to the phone while the far end rings.
         if let f = newFocus, f.state == "active" {
             CallKitBridge.shared.markConnected(callID: f.id)
             ensureAudio(for: f)
         } else if let f = newFocus, f.dir == "out",
                   (f.state == "dialing" || f.state == "alerting"),
                   (info?.audio ?? true) {
-            // Outgoing call before answer: warm the engine so the first
-            // voice frame does not pay AVAudioEngine start-up latency.
-            if audioCallID != nil { stopAudio() }
-            Task { [weak self] in await self?.callAudio.prewarm() }
+            ensureAudio(for: f)
         } else {
             stopAudio()
         }
@@ -938,13 +938,23 @@ final class AppModel: ObservableObject {
         audioTask?.cancel()
         audioTask = Task { [weak self] in
             guard let self, let api = self.api else { return }
-            // Keep trying for most of the first 12 s of the call: an
-            // activation can fail transiently ('!int') right after a previous
-            // CallKit-managed session deactivates, and the device side may
-            // need a moment to open its voice taps.
-            let deadline = Date().addingTimeInterval(12)
+            // Keep trying for the first 12 s of each phase: an activation can
+            // fail transiently ('!int') right after a previous CallKit-managed
+            // session deactivates, and the device side may need a moment to
+            // open its voice taps. While an outgoing call is still dialing or
+            // ringing, a failed window is not fatal: when the far end answers
+            // the call becomes active and applyCalls starts a fresh window.
+            var windowStart = Date()
+            var windowActive = (self.focusCall?.state == "active")
             while !Task.isCancelled {
-                if self.focusCall?.id != call.id || self.focusCall?.state != "active" { return }
+                guard let f = self.focusCall, f.id == call.id else { return }
+                let isActive = f.state == "active"
+                let outgoingRinging = f.dir == "out" && (f.state == "dialing" || f.state == "alerting")
+                guard isActive || outgoingRinging else { return }
+                if isActive && !windowActive {
+                    windowActive = true
+                    windowStart = Date()
+                }
                 if self.callAudio.isStreaming { return }
                 await self.callAudio.start(api: api, callID: call.id)
                 if self.callAudio.isStreaming { return }
@@ -952,18 +962,21 @@ final class AppModel: ObservableObject {
                     self.audioUnavailableCallID = call.id
                     return
                 }
-                if Date() >= deadline { break }
+                if Date().timeIntervalSince(windowStart) >= 12 { break }
                 try? await Task.sleep(nanoseconds: 400_000_000)
             }
             if Task.isCancelled { return }
             if self.audioCallID == call.id && !self.callAudio.isStreaming {
-                self.audioUnavailableCallID = call.id
-                if let err = self.callAudio.errorText, !err.isEmpty {
-                    self.audioNotice = err
-                } else if self.callAudio.lastHTTPStatus == 501 {
-                    self.audioNotice = "设备暂时无法建立通话音频（语音通道未就绪）"
-                } else {
-                    self.audioNotice = "无法建立通话音频，请检查局域网连接"
+                let active = self.focusCall?.id == call.id && self.focusCall?.state == "active"
+                if active {
+                    self.audioUnavailableCallID = call.id
+                    if let err = self.callAudio.errorText, !err.isEmpty {
+                        self.audioNotice = err
+                    } else if self.callAudio.lastHTTPStatus == 501 {
+                        self.audioNotice = "设备暂时无法建立通话音频（语音通道未就绪）"
+                    } else {
+                        self.audioNotice = "无法建立通话音频，请检查局域网连接"
+                    }
                 }
                 self.audioTask = nil
             }

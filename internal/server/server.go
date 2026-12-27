@@ -846,16 +846,19 @@ func (s *Server) handleAudioOut(w http.ResponseWriter, r *http.Request, c *Clien
 		return
 	}
 	t0 := time.Now()
-	abort := make(chan struct{})
-	defer close(abort)
+	opened := make(chan struct{})
+	leave := make(chan struct{})
+	defer close(leave)
 	go func() {
 		select {
-		case <-abort:
+		case <-opened:
+		case <-leave:
 		case <-time.After(2 * time.Second):
 			s.diagf("audio/out call=%s by %s STILL WAITING for session after 2s", callID, c.Name)
 		}
 	}()
 	a, err := s.audioFor(r.Context(), callID)
+	close(opened)
 	if err != nil {
 		s.diagf("audio/out call=%s by %s OPEN FAILED after %dms: %v", callID, c.Name, time.Since(t0).Milliseconds(), err)
 		if errors.Is(err, modem.ErrNoAudio) || errors.Is(err, modem.ErrUnsupported) {

@@ -538,10 +538,57 @@ func (e *E5) getCall(ctx context.Context, path string) (Call, bool) {
 	return c, ok
 }
 
-// ActiveCalls lists the live ModemManager call objects. Ended calls from
-// earlier in the same boot are skipped via deadCalls so a long day of calls
-// cannot slow every poll down to seconds.
+// voiceObserverCalls reads the live calls from the vendor voice observer's
+// status.json (written on every ModemManager call change). It is the fast
+// path for ActiveCalls: reading a small tmpfs file instead of spawning
+// mmcli per call. ok is false when the observer is not available, in which
+// case the caller falls back to querying ModemManager directly.
+//
+// This matters beyond speed: mmcli is serialised within the daemon and a
+// call object costs ~0.35 s to query here, so ModemManager polling starved
+// call.update events (especially right after a daemon restart, when every
+// terminated call of the current boot had to be re-classified one by one)
+// and a call that ended in that window kept its audio taps open.
+func (e *E5) voiceObserverCalls() (calls []Call, ok bool) {
+	st, err := readE5VoiceState()
+	if err != nil || !st.ObserverReady {
+		return nil, false
+	}
+	res := make([]Call, 0, len(st.Calls))
+	for _, vc := range st.Calls {
+		state := mapVoiceObserverState(vc.State)
+		if state == "" || vc.ID == "" {
+			continue
+		}
+		dir := "out"
+		if vc.Direction == "incoming" {
+			dir = "in"
+		}
+		number := vc.Number
+		if number == "--" {
+			number = ""
+		}
+		e.mu.Lock()
+		first, seen := e.firstSeen[vc.ID]
+		if !seen {
+			first = time.Now()
+			e.firstSeen[vc.ID] = first
+		}
+		e.mu.Unlock()
+		res = append(res, Call{ID: vc.ID, Number: number, Dir: dir, State: state, StartedAt: first})
+	}
+	sort.Slice(res, func(i, j int) bool { return res[i].StartedAt.Before(res[j].StartedAt) })
+	return res, true
+}
+
+// ActiveCalls lists the live calls, preferring the vendor voice observer's
+// snapshot and falling back to ModemManager. In the fallback path, ended
+// calls from earlier in the same boot are skipped via deadCalls so a long
+// day of calls cannot slow every poll down to seconds.
 func (e *E5) ActiveCalls(ctx context.Context) ([]Call, error) {
+	if calls, ok := e.voiceObserverCalls(); ok {
+		return calls, nil
+	}
 	ctx, cancel := detach(ctx, 10*time.Second)
 	defer cancel()
 	paths, err := e.callPaths(ctx)

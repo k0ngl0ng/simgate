@@ -134,3 +134,59 @@ func TestCallIDValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestVoiceCallReady(t *testing.T) {
+	for _, tc := range []struct {
+		dir, state string
+		want       bool
+	}{
+		{"outgoing", "dialing", true},
+		{"outgoing", "ringing-out", true},
+		{"outgoing", "active", true},
+		{"outgoing", "held", false},
+		{"outgoing", "terminated", false},
+		{"incoming", "ringing-in", false},
+		{"incoming", "active", true},
+		{"incoming", "held", false},
+		{"", "active", false},
+	} {
+		if got := voiceCallReady(tc.dir, tc.state); got != tc.want {
+			t.Errorf("voiceCallReady(%q, %q) = %v, want %v", tc.dir, tc.state, got, tc.want)
+		}
+	}
+}
+
+func TestMapVoiceObserverState(t *testing.T) {
+	for raw, want := range map[string]string{
+		"dialing":     "dialing",
+		"ringing-out": "alerting",
+		"ringing-in":  "ringing",
+		"waiting":     "ringing",
+		"active":      "active",
+		"held":        "held",
+		"terminated":  "",
+		"unknown":     "",
+	} {
+		if got := mapVoiceObserverState(raw); got != want {
+			t.Errorf("mapVoiceObserverState(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestParseVoiceState(t *testing.T) {
+	raw := `{"available":true,"active":true,"observer_ready":true,"error":null,"calls":[{"id":"85","state":"ringing-out","reason":"unknown","number":"10010","direction":"outgoing","card":0,"sim":"SIM1"}]}`
+	st, err := parseVoiceState([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Active || !st.ObserverReady || len(st.Calls) != 1 {
+		t.Fatalf("parsed %+v", st)
+	}
+	c := st.Calls[0]
+	if c.ID != "85" || c.State != "ringing-out" || c.Direction != "outgoing" || c.Number != "10010" {
+		t.Fatalf("call %+v", c)
+	}
+	if _, err := parseVoiceState([]byte("not json")); err == nil {
+		t.Fatal("accepted invalid json")
+	}
+}

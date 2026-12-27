@@ -81,11 +81,14 @@ func nextAudioID() uint64 {
 //	hw:0,18 (FE_ST_VOICE_PCM_P, play)  AP uplink -> modem      S_VOICE_PCM_P SWITCH
 //
 // Both are 8 kHz mono S16_LE with period 640 / buffer 1280 frames (the values
-// the stock DSP scene uses). Taps opened before the call is answered are left
-// without data when the DSP re-applies its NB -> WB profile at answer, so we
-// open them only once status.json reports the scene active and recycle them
-// (switches off, taps closed, switches on, taps reopened) if a tap goes quiet
-// or its child exits.
+// the stock DSP scene uses). Taps opened before an incoming call is answered
+// are left without data when the DSP re-applies its NB -> WB profile at
+// answer, so incoming calls are only tapped once active; outgoing calls are
+// tapped while still dialing / ringing-out, because the vendor scene already
+// routes ringback and busy prompts (early media) through the voice path and
+// the phone should hear them before the far end answers. A tap that goes
+// quiet (the DSP re-routed at answer) or whose child exits is recycled
+// (switches off, taps closed, switches on, taps reopened).
 //
 // While the remote bridge is up the device's own earpiece/speaker is muted so
 // the room does not hear the far end twice; the original mixer values are
@@ -121,19 +124,72 @@ var (
 	}
 )
 
+// e5VoiceCall is one entry of the vendor voice observer's call list. Its
+// direction uses ModemManager's words (outgoing / incoming) and its state
+// the observer's own vocabulary (dialing, ringing-out, ringing-in, active,
+// held, waiting).
+type e5VoiceCall struct {
+	ID        string `json:"id"`
+	State     string `json:"state"`
+	Reason    string `json:"reason"`
+	Number    string `json:"number"`
+	Direction string `json:"direction"`
+}
+
 type e5VoiceState struct {
-	Active bool    `json:"active"`
-	Error  *string `json:"error"`
+	Active        bool          `json:"active"`
+	Error         *string       `json:"error"`
+	ObserverReady bool          `json:"observer_ready"`
+	Calls         []e5VoiceCall `json:"calls"`
+}
+
+// mapVoiceObserverState translates the vendor observer's call state into
+// SIMGate's vocabulary (dialing | alerting | ringing | active | held).
+// "" means the observer state carries no live call we can represent.
+func mapVoiceObserverState(s string) string {
+	switch s {
+	case "dialing":
+		return "dialing"
+	case "ringing-out", "alerting":
+		return "alerting"
+	case "ringing-in", "waiting":
+		return "ringing"
+	case "active":
+		return "active"
+	case "held":
+		return "held"
+	}
+	return ""
+}
+
+// voiceCallReady matches a call's state in the voice observer against the
+// phase in which its audio may be tapped. Outgoing calls are tappable as
+// soon as the scene routes them (dialing / ringing-out): carrier ringback,
+// colour ring-back tones and busy / switched-off prompts arrive as early
+// media on the same voice path. Incoming calls only once answered, so the
+// vendor's own ringing never reaches the phone.
+func voiceCallReady(direction, state string) bool {
+	switch direction {
+	case "outgoing":
+		return state == "dialing" || state == "ringing-out" || state == "active"
+	case "incoming":
+		return state == "active"
+	}
+	return false
 }
 
 func readE5VoiceState() (e5VoiceState, error) {
-	var st e5VoiceState
 	b, err := os.ReadFile(e5VoiceStatusP)
 	if err != nil {
-		return st, err
+		return e5VoiceState{}, err
 	}
+	return parseVoiceState(b)
+}
+
+func parseVoiceState(b []byte) (e5VoiceState, error) {
+	var st e5VoiceState
 	if err := json.Unmarshal(b, &st); err != nil {
-		return st, err
+		return e5VoiceState{}, err
 	}
 	return st, nil
 }
@@ -282,23 +338,23 @@ func startAplay() (*tapProc, error) {
 // e5Audio is an AudioSession: Read yields downlink PCM from the modem, Write
 // injects uplink PCM to the modem.
 type e5Audio struct {
-	id        uint64
-	openedAt  time.Time
-	callID    string
-	voiceMu   sync.Mutex
-	mu        sync.Mutex
-	down      *tapProc
-	up        *tapProc
-	saved     map[string]string
-	closed    chan struct{}
-	once      sync.Once
-	buf       []byte
-	scratch   []byte
-	lastRec   time.Time
-	stalls    int
-	readBytes int64
+	id         uint64
+	openedAt   time.Time
+	callID     string
+	voiceMu    sync.Mutex
+	mu         sync.Mutex
+	down       *tapProc
+	up         *tapProc
+	saved      map[string]string
+	closed     chan struct{}
+	once       sync.Once
+	buf        []byte
+	scratch    []byte
+	lastRec    time.Time
+	stalls     int
+	readBytes  int64
 	writeBytes int64
-	firstRead bool
+	firstRead  bool
 	firstWrite bool
 	lastReadAt time.Time
 }
@@ -308,68 +364,108 @@ func (a *e5Audio) logf(format string, args ...any) {
 }
 
 func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error) {
-	// Wait for both the modem call state and the vendor voice scene: for an
-	// incoming call answered through CallKit the app requests audio while the
-	// device is still finishing ringing->active, so status.json can briefly
-	// report the scene active (or stale from the ringing profile) before the
-	// DSP switches to the call profile. Opening the taps in that window gets
-	// an immediate pcm_read EIO and a respawn storm, so require the call
-	// itself to be active, then re-check the scene after a short settle.
+	// The vendor voice observer (e5-voice-native) mirrors every ModemManager
+	// call change into /run/e5-voice-audio/status.json: whether the voice
+	// scene is active, and each live call's id, direction and state. Opening
+	// the taps is driven by that file alone. Spawning mmcli on this path is
+	// both slow (each call takes hundreds of ms here) and harmful: mmcli is
+	// serialised with the call poller, and a per-40ms query loop used to
+	// starve pollCalls for the whole ringing phase, so the phone never got
+	// call.update events and a finished call left its taps running.
+	//
+	// Tappable phases:
+	//   - outgoing call: dialing / ringing-out as well as active. The voice
+	//     scene already routes the call while it is being placed, carrying
+	//     ringback, colour ring-back tone or the busy / switched-off prompt
+	//     as early media so the phone hears it before the far end answers.
+	//   - incoming call: only once active. Before that the scene carries the
+	//     vendor's own ringing, which must not reach the phone. The scene
+	//     can briefly be stale from the ringing profile right at answer, so
+	//     after it looks ready we settle and look again before opening taps
+	//     (opening in that window gets an immediate pcm_read EIO and a
+	//     respawn storm).
+	//
+	// A call that ends before the scene ever lists it (instant reject, busy
+	// line) is detected with one ModemManager query after a short grace so
+	// the caller gets "通话已结束" instead of waiting out the deadline.
 	t0 := time.Now()
 	id := nextAudioID()
 	deadline := time.Now().Add(6 * time.Second)
-	idOK := false
-	if cid, ok := e5CallID(callID); ok {
-		idOK = true
-		path := e5CallPrefix + cid
-		for {
-			if time.Now().After(deadline) {
-				audioDebugf("audio#%d call=%s call not active after %dms", id, callID, time.Since(t0).Milliseconds())
-				return nil, fmt.Errorf("%w: 通话尚未接通", ErrNoAudio)
+	cid, idOK := e5CallID(callID)
+
+	look := func() (e5VoiceCall, bool, bool) {
+		st, err := readE5VoiceState()
+		if err != nil {
+			return e5VoiceCall{}, false, false
+		}
+		for _, c := range st.Calls {
+			if c.ID == cid {
+				return c, true, st.Active && voiceCallReady(c.Direction, c.State)
 			}
-			if c, gone, ok := e.queryCall(ctx, path); gone {
-				audioDebugf("audio#%d call=%s call ended while waiting (+%dms)", id, callID, time.Since(t0).Milliseconds())
-				return nil, fmt.Errorf("%w: 通话已结束", ErrNoAudio)
-			} else if ok && c.State == "active" {
-				break
+		}
+		return e5VoiceCall{}, false, false
+	}
+	dir := ""
+	mmcliAt := time.Time{}
+	for {
+		if time.Now().After(deadline) {
+			audioDebugf("audio#%d call=%s audio path not ready after %dms (dir=%q)", id, callID, time.Since(t0).Milliseconds(), dir)
+			return nil, fmt.Errorf("%w: 通话尚未接通", ErrNoAudio)
+		}
+		if idOK {
+			vc, found, ready := look()
+			if found {
+				dir = vc.Direction
+				if ready {
+					audioDebugf("audio#%d call=%s path ready dir=%s state=%s (+%dms)", id, callID, dir, vc.State, time.Since(t0).Milliseconds())
+					break
+				}
+			} else if time.Since(t0) >= 1200*time.Millisecond && time.Since(mmcliAt) >= 1200*time.Millisecond {
+				// Not listed by the observer: either it has not caught up
+				// yet or the call is already gone. One query tells.
+				mmcliAt = time.Now()
+				_, gone, _ := e.queryCall(ctx, e5CallPrefix+cid)
+				if gone {
+					audioDebugf("audio#%d call=%s ended before audio path was ready (+%dms)", id, callID, time.Since(t0).Milliseconds())
+					return nil, fmt.Errorf("%w: 通话已结束", ErrNoAudio)
+				}
 			}
+		} else if st, err := readE5VoiceState(); err == nil && st.Active {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			audioDebugf("audio#%d call=%s cancelled while waiting audio path (+%dms): %v", id, callID, time.Since(t0).Milliseconds(), ctx.Err())
+			return nil, ctx.Err()
+		case <-time.After(30 * time.Millisecond):
+		}
+	}
+	// Let the scene settle, then confirm the call is still in a tappable
+	// phase. Outgoing calls are already on the voice path while dialing, so
+	// only a short settle is needed there.
+	settle := 120 * time.Millisecond
+	if dir == "outgoing" {
+		settle = 60 * time.Millisecond
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(settle):
+	}
+	if idOK {
+		vc, found, ready := look()
+		if !found || !ready {
+			audioDebugf("audio#%d call=%s not ready after settle (found=%v dir=%q state=%q)", id, callID, found, dir, vc.State)
+			return nil, fmt.Errorf("%w: 通话尚未稳定", ErrNoAudio)
+		}
+		if vc.Direction == "incoming" {
+			// Incoming answer: the DSP re-applies its call profile; give the
+			// scene a touch longer than an outgoing call that was already up.
 			select {
 			case <-ctx.Done():
-				audioDebugf("audio#%d call=%s cancelled while waiting call active (+%dms): %v", id, callID, time.Since(t0).Milliseconds(), ctx.Err())
 				return nil, ctx.Err()
 			case <-time.After(60 * time.Millisecond):
 			}
-		}
-	}
-	for {
-		if st, err := readE5VoiceState(); err == nil && st.Active {
-			audioDebugf("audio#%d call=%s voice scene active (+%dms)", id, callID, time.Since(t0).Milliseconds())
-			break
-		}
-		if time.Now().After(deadline) {
-			audioDebugf("audio#%d call=%s voice scene NOT active after %dms", id, callID, time.Since(t0).Milliseconds())
-			return nil, fmt.Errorf("%w: 通话尚未接通（语音场景未激活）", ErrNoAudio)
-		}
-		select {
-		case <-ctx.Done():
-			audioDebugf("audio#%d call=%s cancelled while waiting voice scene (+%dms): %v", id, callID, time.Since(t0).Milliseconds(), ctx.Err())
-			return nil, ctx.Err()
-		case <-time.After(25 * time.Millisecond):
-		}
-	}
-	if idOK {
-		// Let the ringing->active DSP profile settle, then make sure both the
-		// call and the voice scene are still active before opening taps.
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(120 * time.Millisecond):
-		}
-		c, gone, ok := e.queryCall(ctx, e5CallPrefix+strings.TrimPrefix(callID, e5CallPrefix))
-		st, serr := readE5VoiceState()
-		if gone || (ok && c.State != "active") || serr != nil || !st.Active {
-			audioDebugf("audio#%d call=%s not stable after settle (gone=%v state=%q voice=%v err=%v)", id, callID, gone, c.State, st.Active, serr)
-			return nil, fmt.Errorf("%w: 通话尚未稳定", ErrNoAudio)
 		}
 	}
 	a := &e5Audio{id: id, callID: callID, openedAt: time.Now(), saved: map[string]string{}, closed: make(chan struct{}), scratch: make([]byte, 4096)}

@@ -6,7 +6,7 @@
 - **信息**：会话列表、气泡对话、发送短信、新短信/未接来电本地通知；App 图标与「信息」标签显示未读短信 + 未查看未接来电的角标
 - **联系人**：读取 iPhone 系统通讯录（只读，需授权），「联系人」标签页可按姓名/号码搜索，点进联系人后对其任一号码直接「呼叫」或「发信息」；通话记录、短信会话、来电全屏页、CallKit 来电与本地通知都会显示联系人姓名
 - **系统通讯录联动**：在系统「通讯录」打开联系人 → 共享联系人 → 选择 **SIMGate**，可选号码直接「呼叫 / 发信息」（通过 `simgate://` 链接唤起 App）；也支持快捷指令 / 其他 App 直接打开 `simgate://call?number=…`、`simgate://sms?to=…&body=…`
-- **双向语音**：`AVAudioEngine` + `.voiceChat` 模式（回声消除），8 kHz PCM 经 `/api/v1/audio/out` 与 `/api/v1/audio/in` 实时收发
+- **双向语音**：`AVAudioEngine` + `.voiceChat` 模式（回声消除），8 kHz PCM 经 `/api/v1/audio/out` 与 `/api/v1/audio/in` 实时收发。外呼从拨出（`dialing`/`alerting`）起就建立音频，响铃阶段能听到运营商回铃音、彩铃或忙音提示；来电在接通后才建立音频
 - **免装描述文件**：App 会通过 `http://<设备>:8080/ca.crt` 下载设备的本地 CA，并在 `URLSession` 中固定（pinning），不需要在 iPhone「设置」里安装信任证书（Safari / PWA 仍需要）
 - **后台保活**：开启 `UIBackgroundModes: audio`，用静音循环让 App 在锁屏后仍保持 SSE 连接，来电时响铃（仅自签/侧载使用，非 App Store 审核方案）
 - **铃声/振动**：代码生成双音铃声（`AVAudioPlayer` + `AudioServicesPlaySystemSound` 振动）；遵循系统静音模式（静音时只振动不响铃）
@@ -97,7 +97,7 @@ ios/
 ### 省电模式与版本号
 
 - **省电模式**（「设置 → 连接 → 省电模式」，默认关闭）：关闭时固定每 2 秒轮询一次 `/status`，和之前行为一致；开启后由 SSE 事件流驱动即时更新，**空闲时每 15 秒、通话中每 1 秒**才查询设备（空闲时短信约每 45 秒、设备信息约每 90 秒刷新一次），可明显减少后台唤醒和耗电。代价是事件流若异常断开，最多晚约 15 秒才由轮询兜底恢复。
-- **版本号与构建号**：`MARKETING_VERSION`（当前 `0.7.9`）在 Xcode 工程中维护；每次 GitHub Actions 构建会用运行序号覆盖 `CURRENT_PROJECT_VERSION`。安装新 IPA 后到「设置 → 关于」查看 `版本` 与 `构建号`：构建号变了就说明新包已覆盖安装成功；没变则是 Sideloadly 没有覆盖或装的还是旧包。
+- **版本号与构建号**：`MARKETING_VERSION`（当前 `0.8.0`）在 Xcode 工程中维护；每次 GitHub Actions 构建会用运行序号覆盖 `CURRENT_PROJECT_VERSION`。安装新 IPA 后到「设置 → 关于」查看 `版本` 与 `构建号`：构建号变了就说明新包已覆盖安装成功；没变则是 Sideloadly 没有覆盖或装的还是旧包。
 
 ### 已知限制
 
