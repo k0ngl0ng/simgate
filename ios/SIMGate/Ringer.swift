@@ -582,13 +582,13 @@ final class Ringer {
     }
 
     private func stopAudio() {
-        // Only touch the shared session if this ringtone actually started it;
-        // on silent we never activated audio, and after CallKit accepts the
-        // session belongs to the system call UI.
+        // Only stop our own ringtone player. Do NOT deactivate the shared
+        // AVAudioSession here: KeepAlive's silent loop shares the session and
+        // stays alive across ringing (including after CallKit accepts), which
+        // is what keeps the app from being suspended in the background.
         guard player != nil else { return }
         player?.stop()
         player = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     /// The Ring/Silent switch was flipped while we are ringing: drop the
@@ -707,9 +707,9 @@ final class KeepAlive {
     }
 
     func pause() {
-        guard let p = player, !paused else { return }
-        p.pause()
+        guard !paused else { return }
         paused = true
+        player?.pause()
     }
 
     func resume() {

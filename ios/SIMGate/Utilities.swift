@@ -130,9 +130,36 @@ final class Notifier {
         }
     }
 
+    /// One system-delivered reminder scheduled as soon as a call is reported
+    /// to CallKit. It fires even if iOS suspends the app before the CallKit
+    /// callback / watchdog runs (v0.7.4+), so a missed call is never silent.
+    func scheduleIncomingBackup(callID: String, number: String, callerName: String? = nil, badge: Int? = nil) {
+        let content = UNMutableNotificationContent()
+        content.title = "来电"
+        content.body = Self.callerBody(number: number, callerName: callerName)
+        content.sound = alertSound()
+        if let badge, badge >= 0 {
+            content.badge = NSNumber(value: badge)
+        }
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 3.0, repeats: false)
+        let req = UNNotificationRequest(identifier: Self.backupID(callID), content: content, trigger: trigger)
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [Self.backupID(callID)])
+        center.add(req, withCompletionHandler: nil)
+    }
+
+    func cancelIncomingBackup(_ callID: String) {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [Self.backupID(callID)])
+        center.removeDeliveredNotifications(withIdentifiers: [Self.backupID(callID)])
+    }
+
+    private static func backupID(_ callID: String) -> String { "call-\(callID)-backup" }
+
     func cancelIncomingCall(_ callID: String) {
-        let ids = Self.incomingDelays.indices.map { "call-\(callID)-\($0)" }
-        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+        let ids = Self.incomingDelays.indices.map { "call-\(callID)-\($0)" } + [Self.backupID(callID)]
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: ids)
+        center.removeDeliveredNotifications(withIdentifiers: ids)
     }
 }

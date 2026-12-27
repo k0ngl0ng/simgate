@@ -673,7 +673,13 @@ final class AppModel: ObservableObject {
                     CallKitBridge.shared.endCall(callID: old, reason: .answeredElsewhere)
                 }
                 ringingCallID = f.id
-                keepAlive.pause()
+                // Keep the silent keep-alive running while ringing: since
+                // v0.7.2 the local ringer stops as soon as CallKit accepts
+                // the report, and if we had paused KeepAlive here the app
+                // got suspended in the background right after acceptance,
+                // dropping the SSE stream and missing later calls until the
+                // app was opened again. KeepAlive is paused only when the
+                // call actually connects and CallAudio takes the session.
                 if isAppActive {
                     // Foreground: the app's own full-screen incoming screen.
                     ringer.start()
@@ -740,6 +746,13 @@ final class AppModel: ObservableObject {
         // case the system never calls back (e.g. CallKit silently ignored).
         callKitPending.insert(call.id)
         ringer.start()
+        // System-delivered backup: fires even if iOS suspends the app before
+        // the CallKit callback/watchdog can run. Cancelled on acceptance or
+        // replaced by the regular local reminders on fallback.
+        Notifier.shared.scheduleIncomingBackup(callID: call.id,
+                                               number: call.number,
+                                               callerName: contactName(for: call.number),
+                                               badge: badgeCount)
         callKitWatchdogs[call.id]?.cancel()
         callKitWatchdogs[call.id] = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_500_000_000)
@@ -753,6 +766,7 @@ final class AppModel: ObservableObject {
 
     private func presentLocalIncoming(_ call: Call) {
         ringer.start()
+        Notifier.shared.cancelIncomingBackup(call.id)
         Notifier.shared.notifyIncomingCall(callID: call.id,
                                            number: call.number,
                                            callerName: contactName(for: call.number),
@@ -771,6 +785,10 @@ final class AppModel: ObservableObject {
         }
         ringer.stop()
         Notifier.shared.cancelIncomingCall(callID)
+        // The system incoming UI is in charge now, but keep the silent
+        // keep-alive loop running so the app stays reachable for the end of
+        // this call and the next incoming call.
+        if !isAppActive, keepAliveEnabled { keepAlive.ensurePlaying() }
     }
 
     /// CallKit refused the report (or never answered): always fall back to
