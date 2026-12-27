@@ -110,6 +110,16 @@ struct SettingsView: View {
                         get: { model.useSystemCallUI },
                         set: { model.setSystemCallUI($0) }
                     ))
+                    if let err = model.callKitError {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("上次系统来电上报失败")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(err)
+                                .font(.system(size: 12))
+                                .foregroundColor(.red)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 } header: {
                     Text("来电")
                 } footer: {
@@ -198,7 +208,7 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.1"
     }
 
     private var appBuild: String {

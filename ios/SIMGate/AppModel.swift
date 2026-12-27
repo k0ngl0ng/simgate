@@ -58,6 +58,8 @@ final class AppModel: ObservableObject {
     /// otherwise the app's own ringtone + notification reminders are used and
     /// tapping the notification opens the full-screen incoming screen.
     @Published var useSystemCallUI = true
+    /// Last CallKit reportNewIncomingCall failure message, shown in Settings.
+    @Published var callKitError: String?
     /// Currently applied alternate app icon name (nil = default AppIcon).
     @Published var appIconName: String?
     /// System contacts (read-only snapshot; empty until access is granted).
@@ -156,8 +158,11 @@ final class AppModel: ObservableObject {
         CallKitBridge.shared.onEnd = { [weak self] id in
             Task { @MainActor in self?.systemEndedCall(id) }
         }
-        CallKitBridge.shared.onReportFailed = { [weak self] id in
-            Task { @MainActor in self?.fallbackIncomingAlert(id) }
+        CallKitBridge.shared.onReportFailed = { [weak self] id, message in
+            Task { @MainActor in
+                self?.callKitError = message
+                self?.fallbackIncomingAlert(id)
+            }
         }
     }
 
@@ -1040,6 +1045,7 @@ final class AppModel: ObservableObject {
     func setSystemCallUI(_ on: Bool) {
         useSystemCallUI = on
         UserDefaults.standard.set(on, forKey: systemCallUIKey)
+        callKitError = nil
         // A call already ringing in the background switches to the new style.
         if !isAppActive, let id = ringingCallID,
            let c = calls.first(where: { $0.id == id }) ?? callInfoMap[id] {

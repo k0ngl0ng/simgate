@@ -19,7 +19,7 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     /// Called when the user ends/declines from the system call UI.
     var onEnd: ((String) -> Void)?
     /// Reporting failed (e.g. CallKit unavailable): fall back to notifications.
-    var onReportFailed: ((String) -> Void)?
+    var onReportFailed: ((String, String?) -> Void)?
 
     private let provider: CXProvider
     private let lock = NSLock()
@@ -65,12 +65,13 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         update.supportsUngrouping = false
         update.supportsDTMF = false
         provider.reportNewIncomingCall(with: uuid, update: update) { [weak self] error in
-            guard let self, error != nil else { return }
+            guard let self, let error else { return }
+            let message = error.localizedDescription
             self.lock.lock()
             self.reportedUUIDs[callID] = nil
             self.callIDByUUID[uuid] = nil
             self.lock.unlock()
-            DispatchQueue.main.async { self.onReportFailed?(callID) }
+            DispatchQueue.main.async { self.onReportFailed?(callID, message) }
         }
         return true
     }
