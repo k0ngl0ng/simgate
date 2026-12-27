@@ -202,6 +202,9 @@ final class AppModel: ObservableObject {
         CallKitBridge.shared.onReportFailed = { [weak self] id, message in
             Task { @MainActor in self?.systemIncomingFailed(id, message: message) }
         }
+        CallKitBridge.shared.onMuteChanged = { [weak self] id, muted in
+            Task { @MainActor in self?.systemMuteChanged(callID: id, muted: muted) }
+        }
         // Audio coordination diagnostics + keep-alive guard: the silent
         // keep-alive loop must never reset the shared session to .playback
         // while a call or the ringer owns it (that stops the call engine and
@@ -843,6 +846,14 @@ final class AppModel: ObservableObject {
     private func clearCallKitPending(_ callID: String) {
         callKitPending.remove(callID)
         callKitWatchdogs.removeValue(forKey: callID)?.cancel()
+    }
+
+    /// The user toggled mute in the system CallKit UI (lock screen, Control
+    /// Center, Dynamic Island). CallKit does not mute our PCM stream itself,
+    /// so the state must be forwarded to CallAudio's uplink gate.
+    private func systemMuteChanged(callID: String, muted: Bool) {
+        callAudio.note("callkit mute action call=\(callID) muted=\(muted ? 1 : 0)")
+        callAudio.setMuted(muted)
     }
 
     /// The user ended/declined the call from the system CallKit UI.

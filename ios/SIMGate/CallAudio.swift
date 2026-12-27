@@ -81,9 +81,13 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private var engineObserver: NSObjectProtocol?
     private var sessionObservers: [NSObjectProtocol] = []
     private var recovering = false
+    private var speakerRequestGen = 0
 
     override init() {
         super.init()
+        // CallKit re-activates the session when the call answers; re-apply
+        // the wanted output route there, because didActivate resets it.
+        CallKitBridge.shared.speakerWanted = { [weak self] in self?.speakerOn ?? false }
         let nc = NotificationCenter.default
         sessionObservers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             guard let self else { return }
@@ -202,6 +206,10 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         return "cat=\(s.category.rawValue) mode=\(s.mode.rawValue) opt=\(s.categoryOptions.rawValue) sr=\(Int(s.sampleRate)) out=[\(outs)] in=[\(ins)] vol=\(String(format: "%.2f", s.outputVolume)) other=\(s.isOtherAudioPlaying ? 1 : 0)"
     }
 
+    static func routeSummary(_ s: AVAudioSession = .sharedInstance()) -> String {
+        s.currentRoute.outputs.map { "\($0.portType.rawValue)/\($0.portName)" }.joined(separator: ",")
+    }
+
     private static func appStateLabel(_ st: UIApplication.State) -> String {
         switch st {
         case .active: return "foreground"
@@ -293,6 +301,10 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
                 player?.play()
                 note("reuse prewarmed engine (player playing=\(player?.isPlaying == true ? 1 : 0))")
             }
+            // CallKit's didActivate and the prewarm configure both reset the
+            // output route; re-assert the wanted earpiece/speaker route now
+            // that the engine is running.
+            applySpeakerRoute(reason: "start")
             note("downlink GET call=\(callID)")
             startDownlink(api: api, callID: callID)
             // The device waits up to ~3 s for the vendor voice scene to become
@@ -327,10 +339,19 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     @MainActor
     func stop() {
         generation += 1
-        note("stop")
+        note("stop (muted=\(isMuted ? 1 : 0) speaker=\(speakerOn ? 1 : 0) route=\(Self.routeSummary()))")
         stopInternal()
         errorText = nil
         callKitOwned = false
+        // Speaker/mute are per-call states; without resetting them the next
+        // call starts with the previous call's speaker/mute still latched.
+        speakerRequestGen += 1
+        speakerOn = false
+        isMuted = false
+        micLock.lock()
+        mutedFlag = false
+        micSamples.removeAll(keepingCapacity: true)
+        micLock.unlock()
     }
 
     /// Start the voice session and engine ahead of time so an outgoing call
@@ -340,6 +361,15 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     func prewarm() async {
         errorText = nil
         guard engine == nil, !isRunning else { return }
+        // A fresh outgoing call defaults to the earpiece and unmuted; these
+        // flags otherwise stay latched from the previous call and make
+        // prewarm configure the session for the wrong route.
+        speakerOn = false
+        isMuted = false
+        micLock.lock()
+        mutedFlag = false
+        micSamples.removeAll(keepingCapacity: true)
+        micLock.unlock()
         let granted = await requestMicPermission()
         guard granted, engine == nil, !isRunning else { return }
         do {
@@ -366,12 +396,12 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         } catch {
             throw AudioStageError(stage: "激活音频会话", underlying: error)
         }
-        if speakerOn {
-            try? session.overrideOutputAudioPort(.speaker)
-        } else {
-            try? session.overrideOutputAudioPort(.none)
+        do {
+            try session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
+        } catch {
+            note("configure override failed: " + Self.describe(error))
         }
-        note("configured: " + Self.sessionSummary(session))
+        note("configured: " + Self.sessionSummary(session) + " route=[\(Self.routeSummary(session))]")
     }
 
     /// Tear down the HTTP streams only, keeping a running audio engine.
@@ -439,14 +469,90 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         isMuted = on
         micLock.lock()
         mutedFlag = on
+        // Drop already-captured mic frames so muting takes effect at once
+        // instead of sending up to 2 s of buffered speech first.
+        micSamples.removeAll(keepingCapacity: true)
         micLock.unlock()
+        note("muted=\(on ? 1 : 0)")
     }
 
     @MainActor
     func setSpeaker(_ on: Bool) {
         speakerOn = on
+        note("setSpeaker(\(on ? 1 : 0)) eng=\(engine != nil ? 1 : 0) streaming=\(isStreaming ? 1 : 0)")
         guard engine != nil else { return }
-        try? AVAudioSession.sharedInstance().overrideOutputAudioPort(on ? .speaker : .none)
+        applySpeakerRoute(reason: "toggle")
+    }
+
+    /// Apply the wanted earpiece/speaker route through
+    /// `overrideOutputAudioPort`; if that errors or does not actually move
+    /// the built-in route, rebuild the session category with/without
+    /// `.defaultToSpeaker` and restart the engine in place.
+    @MainActor
+    private func applySpeakerRoute(reason: String) {
+        let want = speakerOn
+        speakerRequestGen += 1
+        let gen = speakerRequestGen
+        let session = AVAudioSession.sharedInstance()
+        let before = Self.routeSummary(session)
+        do {
+            try session.overrideOutputAudioPort(want ? .speaker : .none)
+            note("speaker \(want ? "on" : "off") [\(reason)] override ok route [\(before)] -> [\(Self.routeSummary(session))]")
+        } catch {
+            note("speaker \(want ? "on" : "off") [\(reason)] override FAILED: \(Self.describe(error))")
+            if engine != nil { reconfigureForSpeaker(reason: reason) }
+            return
+        }
+        // currentRoute may update a beat after overrideOutputAudioPort
+        // returns; verify and repair only if the built-in route disagrees.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in
+                guard self.speakerRequestGen == gen, self.speakerOn == want, self.engine != nil else { return }
+                let ports = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType }
+                guard !ports.isEmpty,
+                      ports.allSatisfy({ $0 == .builtInReceiver || $0 == .builtInSpeaker }) else { return }
+                let actual = ports.contains(.builtInSpeaker)
+                if actual != want {
+                    self.note("speaker verify mismatch want=\(want ? 1 : 0) actual=\(ports.map { $0.rawValue }) — reconfiguring")
+                    self.reconfigureForSpeaker(reason: "verify")
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func reconfigureForSpeaker(reason: String) {
+        guard engine != nil, !recovering else { return }
+        recovering = true
+        defer { recovering = false }
+        speakerRequestGen += 1
+        let want = speakerOn
+        let session = AVAudioSession.sharedInstance()
+        note("speaker reconfigure [\(reason)] want=\(want ? 1 : 0) callKitOwned=\(callKitOwned ? 1 : 0) before=[\(Self.routeSummary(session))]")
+        teardownEngineOnly()
+        do {
+            let options: AVAudioSession.CategoryOptions = want
+                ? [.allowBluetooth, .defaultToSpeaker]
+                : [.allowBluetooth]
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+            if callKitOwned {
+                try? session.setActive(true)
+            } else {
+                try session.setActive(true)
+            }
+            do {
+                try session.overrideOutputAudioPort(want ? .speaker : .none)
+            } catch {
+                note("speaker reconfigure override failed: " + Self.describe(error))
+            }
+            try startEngine()
+            if isStreaming, let p = player, !p.isPlaying { p.play() }
+            note("speaker reconfigured [\(Self.routeSummary(session))] eng=\(engine?.isRunning == true ? 1 : 0)")
+        } catch {
+            let message = (error as? AudioStageError)?.errorDescription ?? Self.describe(error)
+            note("speaker reconfigure FAILED: \(message) | " + Self.sessionSummary(session))
+        }
     }
 
     // MARK: - Microphone permission
@@ -553,13 +659,15 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         }
         micLock.lock()
         if mutedFlag {
-            micSamples.append(contentsOf: [Int16](repeating: 0, count: count))
+            // Muted: discard captured frames; the uplink loop sends paced
+            // digital silence for as long as nothing is queued.
+            micSamples.removeAll(keepingCapacity: true)
         } else {
             micSamples.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
             if peak > micPeak { micPeak = peak }
-        }
-        if micSamples.count > 16000 {   // cap at 2 s
-            micSamples.removeFirst(micSamples.count - 16000)
+            if micSamples.count > 16000 {   // cap at 2 s
+                micSamples.removeFirst(micSamples.count - 16000)
+            }
         }
         micLock.unlock()
     }
@@ -575,6 +683,11 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private func takeUplinkChunk() -> [Int16] {
         var out = [Int16](repeating: 0, count: chunkSamples)
         micLock.lock()
+        if mutedFlag {
+            micSamples.removeAll(keepingCapacity: true)
+            micLock.unlock()
+            return out
+        }
         let n = min(chunkSamples, micSamples.count)
         if n > 0 {
             out.replaceSubrange(0..<n, with: micSamples[0..<n])

@@ -22,6 +22,12 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     var onReportAccepted: ((String) -> Void)?
     /// Reporting failed (e.g. CallKit unavailable): fall back to notifications.
     var onReportFailed: ((String, String?) -> Void)?
+    /// The system call UI toggled mute (lock screen / Control Center /
+    /// Dynamic Island). The provider owns muting the actual audio stream.
+    var onMuteChanged: ((String, Bool) -> Void)?
+    /// Whether the app currently wants speaker output; re-applied when
+    /// CallKit (re)activates the audio session (didActivate resets the route).
+    var speakerWanted: (() -> Bool)?
 
     private let provider: CXProvider
     private let lock = NSLock()
@@ -215,7 +221,12 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     }
 
     func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+        let id = callID(for: action.callUUID)
         action.fulfill()
+        if let id {
+            let muted = action.isMuted
+            DispatchQueue.main.async { [weak self] in self?.onMuteChanged?(id, muted) }
+        }
     }
 
     func provider(_ provider: CXProvider, perform action: CXSetGroupCallAction) {
@@ -234,6 +245,10 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         // CallKit owns activation here: only configure the category/mode
         // (never setActive) and let CallAudio start its engine on this session.
         try? audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+        // Activation resets the output route; re-assert speaker/earpiece.
+        if let want = speakerWanted?() {
+            try? audioSession.overrideOutputAudioPort(want ? .speaker : .none)
+        }
         lock.lock()
         audioActive = true
         lock.unlock()
