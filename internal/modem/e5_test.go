@@ -140,7 +140,7 @@ func TestVoiceCallReady(t *testing.T) {
 		dir, state string
 		want       bool
 	}{
-		{"outgoing", "dialing", true},
+		{"outgoing", "dialing", false},
 		{"outgoing", "ringing-out", true},
 		{"outgoing", "active", true},
 		{"outgoing", "held", false},

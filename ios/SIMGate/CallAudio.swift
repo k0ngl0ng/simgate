@@ -74,6 +74,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private var dlPeak: Int32 = 0
     private var dlStatAt = Date()
     private var dlFirstLogged = false
+    /// Adaptive downlink gain state (guarded by downLock).
+    private var dlEnv: Float = 0
+    private var dlGain: Float = 2.0
 
     // Self-healing / diagnostics state
     private var callKitOwned = false      // CallKit activated the session; never deactivate it
@@ -82,15 +85,16 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private var sessionObservers: [NSObjectProtocol] = []
     private var recovering = false
     private var speakerRequestGen = 0
+    private var speakerRepairCount = 0
     /// The call audio should be up (between start() and stopInternal()). The
     /// engine watchdog uses this instead of `isStreaming`, because iOS also
     /// stops AVAudioEngine on route/category changes while the downlink is
     /// still connecting (isStreaming == false).
     private var sessionWanted = false
-    /// The modem downlink is narrowband 8 kHz and arrives quiet on the
-    /// earpiece; apply digital gain with a soft limiter so speech is clearly
-    /// audible without hard clipping.
-    private let downlinkGain: Float = 4.0
+    /// Set when the downlink GET was answered with 501: the device's voice
+    /// scene is not ready yet (outgoing call before alerting, incoming call
+    /// before answer). The engine is kept alive and the caller retries.
+    private var retryAfterResponse = false
 
     override init() {
         super.init()
@@ -253,6 +257,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         generation += 1
         let gen = generation
         sessionWanted = true
+        retryAfterResponse = false
         errorText = nil
         lastHTTPStatus = 0
 
@@ -330,14 +335,15 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             applySpeakerRoute(reason: "start")
             note("downlink GET call=\(callID)")
             startDownlink(api: api, callID: callID)
-            // The device waits up to ~3 s for the vendor voice scene to become
-            // active before opening the PCM taps, so stay here until the
-            // downlink is established (or the attempt fails) instead of
-            // cancelling and re-issuing the request every second.
+            // The device answers 200 only once the vendor voice scene is in a
+            // tappable phase (outgoing: alerting / active, incoming: active);
+            // a 501 means "not yet" and is retried by the caller with the
+            // engine kept alive. Stay here until the downlink is established,
+            // the request fails, or the (6 s device + margin) wait expires.
             let deadline = Date().addingTimeInterval(8.0)
             while gen == generation {
                 if isStreaming { return }
-                if errorText != nil { return }
+                if retryAfterResponse || errorText != nil { return }
                 if Date() >= deadline { break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
@@ -369,6 +375,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         // Speaker/mute are per-call states; without resetting them the next
         // call starts with the previous call's speaker/mute still latched.
         speakerRequestGen += 1
+        speakerRepairCount = 0
         speakerOn = false
         isMuted = false
         micLock.lock()
@@ -384,17 +391,21 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     func prewarm() async {
         errorText = nil
         guard engine == nil, !isRunning else { return }
+        let gen = generation
         // A fresh outgoing call defaults to the earpiece and unmuted; these
         // flags otherwise stay latched from the previous call and make
         // prewarm configure the session for the wrong route.
         speakerOn = false
         isMuted = false
+        speakerRepairCount = 0
         micLock.lock()
         mutedFlag = false
         micSamples.removeAll(keepingCapacity: true)
         micLock.unlock()
         let granted = await requestMicPermission()
-        guard granted, engine == nil, !isRunning else { return }
+        // stop()/start() may have run while the permission prompt was up;
+        // never bring an engine up for a call that already ended.
+        guard granted, engine == nil, !isRunning, gen == generation else { return }
         do {
             try configureSession()
             try startEngine()
@@ -447,6 +458,8 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         dlPeak = 0
         dlFirstLogged = false
         dlStatAt = Date()
+        dlEnv = 0
+        dlGain = 2.0
         downLock.unlock()
     }
 
@@ -504,8 +517,14 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     @MainActor
     func setSpeaker(_ on: Bool) {
         speakerOn = on
-        note("setSpeaker(\(on ? 1 : 0)) eng=\(engine != nil ? 1 : 0) streaming=\(isStreaming ? 1 : 0)")
-        guard engine != nil else { return }
+        speakerRepairCount = 0
+        note("setSpeaker(\(on ? 1 : 0)) eng=\(engine != nil ? 1 : 0) running=\(engine?.isRunning == true ? 1 : 0) streaming=\(isStreaming ? 1 : 0) route=[\(Self.routeSummary())] " + Self.sessionSummary())
+        guard engine != nil else {
+            // Engine not up yet (e.g. while the call is still dialing):
+            // start()/configureSession applies the recorded choice.
+            note("setSpeaker recorded for later (engine nil)")
+            return
+        }
         applySpeakerRoute(reason: "toggle")
     }
 
@@ -522,24 +541,38 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         let before = Self.routeSummary(session)
         do {
             try session.overrideOutputAudioPort(want ? .speaker : .none)
-            note("speaker \(want ? "on" : "off") [\(reason)] override ok route [\(before)] -> [\(Self.routeSummary(session))]")
+            note("speaker \(want ? "on" : "off") [\(reason)] override ok route [\(before)] -> [\(Self.routeSummary(session))] cat=\(session.category.rawValue) mode=\(session.mode.rawValue) opts=\(session.categoryOptions.rawValue)")
         } catch {
-            note("speaker \(want ? "on" : "off") [\(reason)] override FAILED: \(Self.describe(error))")
-            if engine != nil { reconfigureForSpeaker(reason: reason) }
+            note("speaker \(want ? "on" : "off") [\(reason)] override FAILED: \(Self.describe(error)) | " + Self.sessionSummary(session))
+            if engine != nil, speakerRepairCount < 4 {
+                speakerRepairCount += 1
+                reconfigureForSpeaker(reason: reason)
+            }
             return
         }
         // currentRoute may update a beat after overrideOutputAudioPort
-        // returns; verify and repair only if the built-in route disagrees.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        // returns; verify (twice: some route changes land late on newer iOS)
+        // and repair only if the built-in route disagrees.
+        scheduleSpeakerVerify(gen: gen, want: want, delay: 0.25)
+        scheduleSpeakerVerify(gen: gen, want: want, delay: 0.9)
+    }
+
+    private func scheduleSpeakerVerify(gen: Int, want: Bool, delay: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             Task { @MainActor in
-                guard self.speakerRequestGen == gen, self.speakerOn == want, self.engine != nil else { return }
+                guard self.speakerRequestGen == gen, self.speakerOn == want, self.engine != nil, !self.recovering else { return }
                 let ports = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType }
                 guard !ports.isEmpty,
                       ports.allSatisfy({ $0 == .builtInReceiver || $0 == .builtInSpeaker }) else { return }
                 let actual = ports.contains(.builtInSpeaker)
                 if actual != want {
-                    self.note("speaker verify mismatch want=\(want ? 1 : 0) actual=\(ports.map { $0.rawValue }) — reconfiguring")
+                    guard self.speakerRepairCount < 4 else {
+                        self.note("speaker still \(actual ? "speaker" : "receiver") want=\(want ? "speaker" : "receiver") after \(self.speakerRepairCount) repairs — giving up")
+                        return
+                    }
+                    self.speakerRepairCount += 1
+                    self.note("speaker verify mismatch want=\(want ? 1 : 0) actual=\(ports.map { $0.rawValue }) — reconfiguring (#\(self.speakerRepairCount))")
                     self.reconfigureForSpeaker(reason: "verify")
                 }
             }
@@ -552,9 +585,10 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         recovering = true
         defer { recovering = false }
         speakerRequestGen += 1
+        let gen = speakerRequestGen
         let want = speakerOn
         let session = AVAudioSession.sharedInstance()
-        note("speaker reconfigure [\(reason)] want=\(want ? 1 : 0) callKitOwned=\(callKitOwned ? 1 : 0) before=[\(Self.routeSummary(session))]")
+        note("speaker reconfigure [\(reason)] want=\(want ? 1 : 0) callKitOwned=\(callKitOwned ? 1 : 0) before=[\(Self.routeSummary(session))] " + Self.sessionSummary(session))
         teardownEngineOnly()
         do {
             let options: AVAudioSession.CategoryOptions = want
@@ -573,7 +607,14 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             }
             try startEngine()
             if isStreaming, let p = player, !p.isPlaying { p.play() }
-            note("speaker reconfigured [\(Self.routeSummary(session))] eng=\(engine?.isRunning == true ? 1 : 0)")
+            let after = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }
+            note("speaker reconfigured want=\(want ? 1 : 0) route=[\(Self.routeSummary(session))] eng=\(engine?.isRunning == true ? 1 : 0) play=\(player?.isPlaying == true ? 1 : 0) opts=\(session.categoryOptions.rawValue)")
+            // Confirm the rebuilt route actually took; retries are bounded
+            // by speakerRepairCount inside scheduleSpeakerVerify.
+            scheduleSpeakerVerify(gen: gen, want: want, delay: 0.4)
+            if want, !after.contains(AVAudioSession.Port.builtInSpeaker.rawValue) {
+                note("speaker reconfigure: route is still [\(after.joined(separator: ","))]")
+            }
         } catch {
             let message = (error as? AudioStageError)?.errorDescription ?? Self.describe(error)
             note("speaker reconfigure FAILED: \(message) | " + Self.sessionSummary(session))
@@ -705,6 +746,12 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         return p
     }
 
+    private func mutedSnapshot() -> Bool {
+        micLock.lock()
+        defer { micLock.unlock() }
+        return mutedFlag
+    }
+
     private func takeUplinkChunk() -> [Int16] {
         var out = [Int16](repeating: 0, count: chunkSamples)
         micLock.lock()
@@ -785,6 +832,16 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         if let err {
             if let apiErr = err as? APIError {
                 lastHTTPStatus = apiErr.status
+                if apiErr.status == 501 {
+                    // The device's voice scene is not in a tappable phase yet
+                    // (outgoing before alerting, incoming before answer). Keep
+                    // the engine and active session alive; the caller retries
+                    // the GET shortly and start() reuses this engine.
+                    retryAfterResponse = true
+                    note("downlink not ready (501: \(apiErr.message)) — keeping engine for retry")
+                    stopStreams()
+                    return
+                }
                 errorText = apiErr.message
             } else {
                 let ns = err as NSError
@@ -830,7 +887,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             case .record: cat = "rec"
             default: cat = s.category.rawValue
             }
-            statLine = "dl \(dlBytes)B/\(dlChunks)ch pending=\(pendingDownFrames)f peak=\(dlPeak) eng=\(eng) play=\(ply) sr=\(Int(s.sampleRate)) route=\(route) cat=\(cat)"
+            statLine = "dl \(dlBytes)B/\(dlChunks)ch pending=\(pendingDownFrames)f peak=\(dlPeak) gain=\(String(format: "%.1f", dlGain)) eng=\(eng) play=\(ply) sr=\(Int(s.sampleRate)) route=\(route) cat=\(cat)"
             dlStatAt = now
             dlPeak = 0
         }
@@ -866,6 +923,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         buf.frameLength = AVAudioFrameCount(frames)
         let dst = channels[0]
         var chunkPeak: Int32 = 0
+        var sumSq: Float = 0
         chunk.withUnsafeBytes { raw in
             for i in 0..<frames {
                 let lo = UInt16(raw[i * 2])
@@ -873,16 +931,33 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
                 let v = Int16(bitPattern: lo | (hi << 8))
                 let a = abs(Int32(v))
                 if a > chunkPeak { chunkPeak = a }
-                // 8 kHz modem voice arrives quiet; lift it ~12 dB and soft-limit
-                // with tanh so loud peaks do not hard-clip.
-                let x = Float(v) * (downlinkGain / 32768.0)
-                dst[i] = tanhf(x)
+                let f = Float(v) / 32768.0
+                sumSq += f * f
             }
         }
-        if chunkPeak > 0 {
-            downLock.lock()
-            if chunkPeak > dlPeak { dlPeak = chunkPeak }
-            downLock.unlock()
+        // Adaptive digital gain + soft limiter: the 8 kHz modem downlink
+        // ranges from very quiet speech to already-hot carrier tones, so a
+        // fixed gain either leaves speech too quiet or hard-clips it. Track a
+        // slow RMS envelope, steer the gain toward a target RMS (~0.16 FS,
+        // bounded 1x..6x) and soft-limit the peaks with tanh.
+        let rms = sqrtf(sumSq / Float(max(1, frames)))
+        downLock.lock()
+        if rms > 0.004 {
+            dlEnv = max(rms, dlEnv * 0.90)
+            let target = min(6.0, max(1.0, 0.16 / max(dlEnv, 0.004)))
+            dlGain += (target - dlGain) * 0.35
+        }
+        let gain = dlGain
+        if chunkPeak > 0 && chunkPeak > dlPeak { dlPeak = chunkPeak }
+        downLock.unlock()
+        chunk.withUnsafeBytes { raw in
+            for i in 0..<frames {
+                let lo = UInt16(raw[i * 2])
+                let hi = UInt16(raw[i * 2 + 1])
+                let v = Int16(bitPattern: lo | (hi << 8))
+                let x = Float(v) / 32768.0 * gain * 1.1
+                dst[i] = tanhf(x)
+            }
         }
         player.scheduleBuffer(buf, at: nil, options: [], completionCallbackType: .dataConsumed) { [weak self] _ in
             guard let self else { return }
@@ -920,7 +995,8 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
                 let nowNs = DispatchTime.now().uptimeNanoseconds
                 if nowNs - lastStat >= 2_000_000_000 {
                     let peak = self.takeMicPeak()
-                    self.noteAsync("ul ok=\(ok) fail=\(fail) micPeak=\(peak)\(lastErr.isEmpty ? "" : " lastErr=\(lastErr)")")
+                    let muted = self.mutedSnapshot() ? 1 : 0
+                    self.noteAsync("ul ok=\(ok) fail=\(fail) micPeak=\(peak) muted=\(muted)\(lastErr.isEmpty ? "" : " lastErr=\(lastErr)")")
                     lastStat = nowNs
                 }
                 next = next &+ 80_000_000

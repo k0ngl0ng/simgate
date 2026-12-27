@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Combine
 import AVFoundation
 import UIKit
 import Contacts
@@ -88,8 +89,13 @@ final class AppModel: ObservableObject {
     private var eventsTask: Task<Void, Never>?
     private var pollTask: Task<Void, Never>?
     private var audioTask: Task<Void, Never>?
+    private var audioTaskToken: UUID?
     private var audioCallID: String?
     private var audioUnavailableCallID: String?
+    /// Forwards CallAudio's objectWillChange to the model so views observing
+    /// only `model` (call screen mute/speaker buttons, audio diagnostics)
+    /// refresh the moment a control or the stream state changes.
+    private var audioCancellable: AnyCancellable?
 
     // SMS bookkeeping
     private var knownSMSIDs: Set<String> = []
@@ -218,6 +224,18 @@ final class AppModel: ObservableObject {
         }
         ringer.onDiag = { [weak self] text in
             Task { @MainActor in self?.callAudio.note(text) }
+        }
+        // CallAudio is a nested ObservableObject: SwiftUI views holding only
+        // `model` do not observe it unless the model re-publishes its changes.
+        // Without this the in-call mute / speaker buttons (and the audio log)
+        // only refreshed on the next 2 s status poll, so a tap looked ignored.
+        audioCancellable = callAudio.objectWillChange.sink { [weak self] _ in
+            guard let self else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self.objectWillChange.send() }
+            } else {
+                Task { @MainActor in self.objectWillChange.send() }
+            }
         }
         recomputeBadge()
     }
@@ -727,17 +745,22 @@ final class AppModel: ObservableObject {
             }
         }
 
-        // Audio lifecycle: the focused active call, and an outgoing call
-        // that is still dialing/ringing so the carrier's early media
-        // (ringback, colour ring-back tone, or the busy / switched-off
-        // prompt) is streamed to the phone while the far end rings.
+        // Audio lifecycle: the focused active call; an outgoing call once the
+        // device reports alerting (ringing-out) so the carrier's early media
+        // (ringback, colour ring-back tone, busy / switched-off prompt) is
+        // streamed while the far end rings; and a prewarmed engine while still
+        // dialing. Dialing itself carries no early media on the device (the
+        // voice scene switches to its ring-back profile only at alerting), so
+        // the downlink is not requested until then.
         if let f = newFocus, f.state == "active" {
             CallKitBridge.shared.markConnected(callID: f.id)
             ensureAudio(for: f)
-        } else if let f = newFocus, f.dir == "out",
-                  (f.state == "dialing" || f.state == "alerting"),
+        } else if let f = newFocus, f.dir == "out", f.state == "alerting",
                   (info?.audio ?? true) {
             ensureAudio(for: f)
+        } else if let f = newFocus, f.dir == "out", f.state == "dialing",
+                  (info?.audio ?? true) {
+            prewarmAudio(for: f)
         } else {
             stopAudio()
         }
@@ -915,6 +938,36 @@ final class AppModel: ObservableObject {
 
     // MARK: - Audio coordination
 
+    /// Warm the audio session and AVAudioEngine while an outgoing call is
+    /// still dialing, so the first alerting frame does not pay engine
+    /// start-up latency. `ensureAudio` reuses the running engine as soon as
+    /// the call reaches alerting / active (and keeps the user's per-call
+    /// mute / speaker choices made in the meantime).
+    private func prewarmAudio(for call: Call) {
+        guard info?.audio ?? true else {
+            stopAudio()
+            return
+        }
+        if audioUnavailableCallID == call.id { return }
+        if audioCallID == call.id && (callAudio.isStreaming || callAudio.isRunning) { return }
+        if audioCallID != call.id {
+            if audioCallID != nil { stopAudio() }
+            audioTask?.cancel()
+            audioTask = nil
+            audioUnavailableCallID = nil
+        }
+        audioCallID = call.id
+        audioNotice = nil
+        keepAlive.pause()
+        CallKitBridge.shared.endCalls(except: call.id)
+        audioTask?.cancel()
+        audioTask = nil
+        Task { [weak self] in
+            guard let self else { return }
+            await self.callAudio.prewarm()
+        }
+    }
+
     private func ensureAudio(for call: Call) {
         guard info?.audio ?? true else {
             stopAudio()
@@ -936,34 +989,45 @@ final class AppModel: ObservableObject {
         // activate it. End anything still reported before starting audio.
         CallKitBridge.shared.endCalls(except: call.id)
         audioTask?.cancel()
+        let token = UUID()
+        audioTaskToken = token
         audioTask = Task { [weak self] in
             guard let self, let api = self.api else { return }
             // Keep trying for the first 12 s of each phase: an activation can
             // fail transiently ('!int') right after a previous CallKit-managed
             // session deactivates, and the device side may need a moment to
-            // open its voice taps. While an outgoing call is still dialing or
-            // ringing, a failed window is not fatal: when the far end answers
-            // the call becomes active and applyCalls starts a fresh window.
+            // open its voice taps (501 while the voice scene is not ready).
+            // While an outgoing call is still alerting, a failed window is not
+            // fatal: when the far end answers the call becomes active and
+            // applyCalls starts a fresh window.
             var windowStart = Date()
             var windowActive = (self.focusCall?.state == "active")
             while !Task.isCancelled {
-                guard let f = self.focusCall, f.id == call.id else { return }
+                guard let f = self.focusCall, f.id == call.id else { break }
                 let isActive = f.state == "active"
-                let outgoingRinging = f.dir == "out" && (f.state == "dialing" || f.state == "alerting")
-                guard isActive || outgoingRinging else { return }
+                let isAlerting = f.dir == "out" && f.state == "alerting"
+                guard isActive || isAlerting else { break }
                 if isActive && !windowActive {
                     windowActive = true
                     windowStart = Date()
                 }
-                if self.callAudio.isStreaming { return }
+                if self.callAudio.isStreaming { break }
                 await self.callAudio.start(api: api, callID: call.id)
-                if self.callAudio.isStreaming { return }
+                if self.callAudio.isStreaming { break }
                 if self.callAudio.lastHTTPStatus == 403 {
                     self.audioUnavailableCallID = call.id
-                    return
+                    break
                 }
                 if Date().timeIntervalSince(windowStart) >= 12 { break }
                 try? await Task.sleep(nanoseconds: 400_000_000)
+            }
+            // The retry loop is done (streaming, unavailable, window spent or
+            // call moved on). Clearing the handle here lets a stream that ends
+            // mid-call be restarted by the next applyCalls/ensureAudio instead
+            // of looking like a still-running task forever.
+            if self.audioTaskToken == token {
+                self.audioTask = nil
+                self.audioTaskToken = nil
             }
             if Task.isCancelled { return }
             if self.audioCallID == call.id && !self.callAudio.isStreaming {
@@ -978,7 +1042,6 @@ final class AppModel: ObservableObject {
                         self.audioNotice = "无法建立通话音频，请检查局域网连接"
                     }
                 }
-                self.audioTask = nil
             }
         }
     }
@@ -986,6 +1049,7 @@ final class AppModel: ObservableObject {
     private func stopAudio() {
         audioTask?.cancel()
         audioTask = nil
+        audioTaskToken = nil
         audioNotice = nil
         guard audioCallID != nil || callAudio.isRunning || callAudio.isStreaming else {
             keepAliveResumeIfNeeded()
@@ -1219,6 +1283,7 @@ final class AppModel: ObservableObject {
         pollTask = nil
         audioTask?.cancel()
         audioTask = nil
+        audioTaskToken = nil
         callAudio.stop()
         ringer.stop()
         if let id = ringingCallID { Notifier.shared.cancelIncomingCall(id) }

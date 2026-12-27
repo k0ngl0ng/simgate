@@ -140,7 +140,7 @@ data: {"type":"status","status":{...}}
 - 下行（设备→客户端）：`GET /api/v1/audio/out?call=<callID>`，`application/octet-stream`，持续分块（chunked），随通话结束而结束
 - 上行（客户端→设备）：`POST /api/v1/audio/in?call=<callID>`，原始 body 流，可多次追加
 - 无音频通路时返回 `501 {"error":"modem: voice audio not available"}`
-- 建立时机（E5 后端）：外呼在 `dialing` / `alerting` 阶段即建立（设备语音场景已路由该通话，下行承载回铃音、彩铃、忙音等早期媒体），通话接通后同一会话继续使用；来电在 `active`（接通）后才建立，设备端本地铃声不会进入下行。状态来源为 `/run/e5-voice-audio/status.json` 的 `active` 与 `calls[]`（`id`/`direction`/`state`）
+- 建立时机（E5 后端）：外呼只在 `ringing-out`（App 侧 `alerting`，设备语音场景切到回铃音 Profile）与 `active` 才可打开 PCM，下行承载回铃音、彩铃、忙音等早期媒体，通话接通后同一会话继续使用；`dialing` 阶段无早期媒体且打开会在 Profile 切换时被杀，因此不在 `dialing` 期拉流（App 此时只预热引擎）。来电在 `active`（接通）后才打开，设备端本地铃声不会进入下行。未到可打开阶段时返回 `501`（`通话尚未接通` / `通话尚未稳定`），客户端保留引擎稍后重试。状态来源为 `/run/e5-voice-audio/status.json` 的 `active` 与 `calls[]`（`id`/`direction`/`state`）
 - 裸 PCM 未加密：只在可信局域网或加密隧道中使用
 
 ## 5. 中继协议

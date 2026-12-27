@@ -430,7 +430,9 @@ struct CallScreen: View {
         if model.info?.audio == false {
             return "设备没有可用的通话音频"
         }
-        if let err = model.callAudio.errorText, !err.isEmpty {
+        // Transient connection attempts while ringing (device answers 501
+        // until the voice scene is tappable) are not user-facing errors.
+        if call.state == "active", let err = model.callAudio.errorText, !err.isEmpty {
             return err
         }
         if let notice = model.audioNotice {
@@ -438,6 +440,9 @@ struct CallScreen: View {
         }
         if call.state == "active" && !model.callAudio.isStreaming {
             return "正在建立通话音频…"
+        }
+        if call.dir == "out", call.state == "alerting" && !model.callAudio.isStreaming {
+            return "正在接通回铃音…"
         }
         return nil
     }

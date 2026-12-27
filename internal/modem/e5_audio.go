@@ -81,14 +81,18 @@ func nextAudioID() uint64 {
 //	hw:0,18 (FE_ST_VOICE_PCM_P, play)  AP uplink -> modem      S_VOICE_PCM_P SWITCH
 //
 // Both are 8 kHz mono S16_LE with period 640 / buffer 1280 frames (the values
-// the stock DSP scene uses). Taps opened before an incoming call is answered
-// are left without data when the DSP re-applies its NB -> WB profile at
-// answer, so incoming calls are only tapped once active; outgoing calls are
-// tapped while still dialing / ringing-out, because the vendor scene already
-// routes ringback and busy prompts (early media) through the voice path and
-// the phone should hear them before the far end answers. A tap that goes
-// quiet (the DSP re-routed at answer) or whose child exits is recycled
-// (switches off, taps closed, switches on, taps reopened).
+// the stock DSP scene uses). A tap only carries audio when it is opened AFTER
+// the DSP has entered the phase whose audio it should carry: during an
+// outgoing call's dialing phase the DSP is still in the call-setup profile
+// (capture yields silence, or dies with PCM EIO when the DSP switches to the
+// ring-back profile as alerting starts), and a tap left open across that
+// switch stays broken for the rest of alerting. So the taps are opened once
+// the observer reports ringing-out (earlier media: carrier ringback, colour
+// ring-back tone, busy / switched-off prompt) or active, and incoming calls
+// only once active. A tap that dies on a later transition (alerting ->
+// active) or whose child exits is recycled (switches off, taps closed after a
+// settle delay, switches on, taps reopened) and the fresh open after the new
+// profile is in effect delivers audio again.
 //
 // While the remote bridge is up the device's own earpiece/speaker is muted so
 // the room does not hear the far end twice; the original mixer values are
@@ -121,6 +125,16 @@ var (
 	e5SavedControls = []string{
 		e5SwitchCapC, e5SwitchPCMPlay,
 		e5MuteADCGain, e5MuteSpeaker, e5MuteEarpiece,
+	}
+	// e5MuteControls silence the device itself while the bridge carries the
+	// call: its own earpiece/speaker (so the room does not hear the far end
+	// twice) and the device microphone gain ADC2 (so the far end does not
+	// hear the room through the phone's mic — the AP uplink stream is mixed
+	// with the local mic, so muting the phone alone does not silence it).
+	e5MuteControls = []struct{ name, value string }{
+		{e5MuteSpeaker, "on"},
+		{e5MuteEarpiece, "on"},
+		{e5MuteADCGain, "0,0"},
 	}
 )
 
@@ -163,15 +177,23 @@ func mapVoiceObserverState(s string) string {
 }
 
 // voiceCallReady matches a call's state in the voice observer against the
-// phase in which its audio may be tapped. Outgoing calls are tappable as
-// soon as the scene routes them (dialing / ringing-out): carrier ringback,
-// colour ring-back tones and busy / switched-off prompts arrive as early
-// media on the same voice path. Incoming calls only once answered, so the
-// vendor's own ringing never reaches the phone.
+// phase in which its audio may be tapped.
+//
+// Outgoing calls are tapped from ringing-out (alerting) on: once the network
+// starts alerting, the DSP switches to the ring-back profile and delivers the
+// carrier ringback / colour ring-back tone / busy prompt on the voice capture
+// path, so the phone hears them while the far end rings. The dialing phase is
+// deliberately NOT tappable: taps opened while dialing run across that
+// profile switch and come out either silent (no downlink yet) or dead with
+// PCM EIO, and a tap that was open across the switch could not be re-opened
+// during the rest of alerting. Opening after the switch delivers audio
+// immediately (verified on the device: 16 s of ringback at RMS 2k-7k).
+// Incoming calls are only tapped once answered, so the vendor's own ringing
+// never reaches the phone.
 func voiceCallReady(direction, state string) bool {
 	switch direction {
 	case "outgoing":
-		return state == "dialing" || state == "ringing-out" || state == "active"
+		return state == "ringing-out" || state == "active"
 	case "incoming":
 		return state == "active"
 	}
@@ -338,13 +360,21 @@ func startAplay() (*tapProc, error) {
 // e5Audio is an AudioSession: Read yields downlink PCM from the modem, Write
 // injects uplink PCM to the modem.
 type e5Audio struct {
-	id         uint64
-	openedAt   time.Time
-	callID     string
-	voiceMu    sync.Mutex
-	mu         sync.Mutex
-	down       *tapProc
-	up         *tapProc
+	id       uint64
+	openedAt time.Time
+	callID   string
+	voiceMu  sync.Mutex
+	mu       sync.Mutex
+	down     *tapProc
+	up       *tapProc
+	// tapGen identifies the current set of taps: it is bumped when recycle
+	// takes the taps down and again when new ones are spawned. A reader or
+	// writer that saw its tap fail/missing under generation N only asks for a
+	// recycle while the taps are still the ones it saw; once recycle has
+	// replaced them the request is stale. Without this every waiter queued on
+	// voiceMu during one recycle killed the freshly respawned taps in turn
+	// (recAge=0.00s), looping for the rest of the call.
+	tapGen     uint64
 	saved      map[string]string
 	closed     chan struct{}
 	once       sync.Once
@@ -374,10 +404,15 @@ func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 	// call.update events and a finished call left its taps running.
 	//
 	// Tappable phases:
-	//   - outgoing call: dialing / ringing-out as well as active. The voice
-	//     scene already routes the call while it is being placed, carrying
-	//     ringback, colour ring-back tone or the busy / switched-off prompt
-	//     as early media so the phone hears it before the far end answers.
+	//   - outgoing call: ringing-out (alerting) and active, never dialing.
+	//     The ring-back profile the DSP enters at alerting carries the
+	//     carrier ringback / colour ring-back tone / busy prompt on the
+	//     voice capture path, and a tap opened at that point keeps
+	//     delivering it (verified on the device). Opening during dialing
+	//     instead yields silence and then a dead tap (PCM EIO) at the
+	//     profile switch. Once the call answers the DSP switches back to
+	//     the call profile; a tap opened while ringing dies there and is
+	//     recycled into a fresh one.
 	//   - incoming call: only once active. Before that the scene carries the
 	//     vendor's own ringing, which must not reach the phone. The scene
 	//     can briefly be stale from the ringing profile right at answer, so
@@ -511,12 +546,7 @@ func (a *e5Audio) start() error {
 	}
 	// Mute the device's own output: the far end is heard on the phone. The
 	// three controls are independent, so set them in parallel.
-	mutes := []struct{ name, value string }{
-		{e5MuteSpeaker, "on"},
-		{e5MuteEarpiece, "on"},
-		{e5MuteADCGain, "0,0"},
-	}
-	for _, m := range mutes {
+	for _, m := range e5MuteControls {
 		wg.Add(1)
 		go func(name, value string) {
 			defer wg.Done()
@@ -528,7 +558,56 @@ func (a *e5Audio) start() error {
 		return err
 	}
 	a.logf("mixer saved=%v switches=on taps spawned", a.saved)
+	// The vendor voice daemon re-applies its call route on every call state
+	// change (e.g. when the far end answers), which turns the local mutes
+	// back off; keep them asserted for as long as this session is open.
+	go a.guardMutes()
 	return nil
+}
+
+// guardMutes re-asserts the three local-mute controls while the bridge
+// session is open. The vendor voice scene rewrites VBC ADC2 DG Set (device
+// mic), Speaker Mute and Earpiece Mute whenever the call state changes, so
+// without this the phone's own speaker/mic would quietly rejoin the call:
+// the room would hear the far end and the far end would hear the room even
+// while the phone's mute/speaker controls say otherwise.
+func (a *e5Audio) guardMutes() {
+	t := time.NewTicker(250 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-a.closed:
+			return
+		case <-t.C:
+		}
+		a.voiceMu.Lock()
+		if a.isClosed() || a.saved == nil {
+			a.voiceMu.Unlock()
+			return
+		}
+		var wg sync.WaitGroup
+		for _, m := range e5MuteControls {
+			wg.Add(1)
+			go func(name, value string) {
+				defer wg.Done()
+				cur, err := amixerGet(name)
+				if err == nil && cur == value {
+					return
+				}
+				if serr := amixerSet(name, value); serr != nil {
+					if !a.isClosed() {
+						a.logf("guard: set %s=%s failed: %v", name, value, serr)
+					}
+					return
+				}
+				if !a.isClosed() {
+					a.logf("guard: re-applied %s=%s (was %q)", name, value, cur)
+				}
+			}(m.name, m.value)
+		}
+		wg.Wait()
+		a.voiceMu.Unlock()
+	}
 }
 
 func (a *e5Audio) spawnLocked() error {
@@ -550,6 +629,7 @@ func (a *e5Audio) spawnLocked() error {
 		}
 		a.up = u
 	}
+	a.tapGen++
 	return nil
 }
 
@@ -580,8 +660,10 @@ func (a *e5Audio) isClosed() bool {
 
 // recycle closes both taps, toggles the switches off/on (a fresh voice scene
 // start is what clears a wedged tap after the DSP re-applies its profile at
-// answer) and reopens them.
-func (a *e5Audio) recycle(reason string) {
+// answer) and reopens them. gen is the tapGen the caller observed broken; if
+// the taps have already been replaced since (another goroutine recycled while
+// this one waited on voiceMu) the request is stale and ignored.
+func (a *e5Audio) recycle(gen uint64, reason string) {
 	if a.isClosed() {
 		return
 	}
@@ -591,12 +673,18 @@ func (a *e5Audio) recycle(reason string) {
 		return
 	}
 	a.mu.Lock()
+	if a.tapGen != gen {
+		tapGen := a.tapGen
+		a.mu.Unlock()
+		a.logf("recycle(%s) ignored: stale gen=%d taps now gen=%d", reason, gen, tapGen)
+		return
+	}
 	now := time.Now()
 	if now.Sub(a.lastRec) < 600*time.Millisecond {
 		a.mu.Unlock()
-		// Another goroutine is already recycling the taps; let it finish
-		// instead of toggling the switches again (concurrent toggles leave
-		// the FE returning EINVAL on open).
+		// Another goroutine already recycled the taps a moment ago; let
+		// that respawn stand instead of toggling the switches again
+		// (concurrent toggles leave the FE returning EINVAL on open).
 		a.logf("recycle(%s) throttled", reason)
 		time.Sleep(120 * time.Millisecond)
 		return
@@ -606,6 +694,7 @@ func (a *e5Audio) recycle(reason string) {
 	stalls := a.stalls
 	down, up := a.down, a.up
 	a.down, a.up = nil, nil
+	a.tapGen++
 	a.mu.Unlock()
 	a.logf("recycle #%d: %s recAge=%.2fs playAge=%.2fs read=%dB write=%dB",
 		stalls, reason, down.age(), up.age(), a.readBytes, a.writeBytes)
@@ -666,6 +755,7 @@ func (a *e5Audio) ReadContext(ctx context.Context, p []byte) (int, error) {
 		}
 		a.mu.Lock()
 		down := a.down
+		gen := a.tapGen
 		a.mu.Unlock()
 		if down == nil {
 			// recycle() owns respawning (under voiceMu); never spawn a second
@@ -673,7 +763,7 @@ func (a *e5Audio) ReadContext(ctx context.Context, p []byte) (int, error) {
 			missing++
 			if missing >= 6 {
 				missing = 0
-				a.recycle("downlink tap missing")
+				a.recycle(gen, "downlink tap missing")
 			}
 			select {
 			case <-a.closed:
@@ -707,9 +797,9 @@ func (a *e5Audio) ReadContext(ctx context.Context, p []byte) (int, error) {
 			}
 			a.logf("Read: %v after %.2fs rec run (total %dB)", err, down.age(), a.readBytes)
 			if os.IsTimeout(err) {
-				a.recycle("downlink silent 1.5s")
+				a.recycle(gen, "downlink silent 1.5s")
 			} else {
-				a.recycle(fmt.Sprintf("downlink: %v", err))
+				a.recycle(gen, fmt.Sprintf("downlink: %v", err))
 			}
 			if ctx.Err() != nil {
 				return 0, ctx.Err()
@@ -739,12 +829,13 @@ func (a *e5Audio) Write(p []byte) (int, error) {
 		}
 		a.mu.Lock()
 		up := a.up
+		gen := a.tapGen
 		a.mu.Unlock()
 		if up == nil {
 			missing++
 			if missing >= 6 {
 				missing = 0
-				a.recycle("uplink tap missing")
+				a.recycle(gen, "uplink tap missing")
 			}
 			select {
 			case <-a.closed:
@@ -771,7 +862,7 @@ func (a *e5Audio) Write(p []byte) (int, error) {
 			return total, io.ErrClosedPipe
 		}
 		a.logf("Write: %v after %.2fs play run (total %dB)", err, up.age(), a.writeBytes)
-		a.recycle(fmt.Sprintf("uplink: %v", err))
+		a.recycle(gen, fmt.Sprintf("uplink: %v", err))
 	}
 	return total, nil
 }
