@@ -1017,9 +1017,30 @@ final class AppModel: ObservableObject {
 
     // MARK: - Call actions
 
+    /// Strip formatting copied from Contacts or the clipboard so numbers like
+    /// "138 2559 2001" / "+86 (138) 2559-2001" dial as digits with an optional
+    /// leading "+" and * # codes; keeps the device's number validation happy.
+    nonisolated static func normalizedDialNumber(_ raw: String) -> String {
+        var out = ""
+        for ch in raw {
+            switch ch {
+            case "+" where out.isEmpty:
+                out.append(ch)
+            case "0"..."9", "*", "#":
+                out.append(ch)
+            default:
+                continue
+            }
+        }
+        return out
+    }
+
     func dial(_ number: String) {
-        let num = number.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !num.isEmpty else { return }
+        let num = Self.normalizedDialNumber(number)
+        guard !num.isEmpty else {
+            lastError = "无效的电话号码"
+            return
+        }
         guard let api else {
             lastError = "尚未配对"
             return

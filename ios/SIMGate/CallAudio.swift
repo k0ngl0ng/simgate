@@ -82,6 +82,15 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private var sessionObservers: [NSObjectProtocol] = []
     private var recovering = false
     private var speakerRequestGen = 0
+    /// The call audio should be up (between start() and stopInternal()). The
+    /// engine watchdog uses this instead of `isStreaming`, because iOS also
+    /// stops AVAudioEngine on route/category changes while the downlink is
+    /// still connecting (isStreaming == false).
+    private var sessionWanted = false
+    /// The modem downlink is narrowband 8 kHz and arrives quiet on the
+    /// earpiece; apply digital gain with a soft limiter so speech is clearly
+    /// audible without hard clipping.
+    private let downlinkGain: Float = 4.0
 
     override init() {
         super.init()
@@ -108,7 +117,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
                 let outs = route.outputs.map { "\($0.portType.rawValue)/\($0.portName)" }.joined(separator: ",")
                 let ins = route.inputs.map { "\($0.portType.rawValue)/\($0.portName)" }.joined(separator: ",")
                 self.note("route change reason=\(raw) out=[\(outs)] in=[\(ins)] streaming=\(self.isStreaming ? 1 : 0) eng=\(self.engine?.isRunning == true ? 1 : 0)")
-                if self.isStreaming { self.recoveryTick() }
+                self.recoveryTick()
             }
         })
         sessionObservers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
@@ -141,28 +150,41 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     /// the engine in place (keeping the stream) when that is detected.
     @MainActor
     private func recoveryTick() {
-        guard isStreaming, !recovering else { return }
+        guard sessionWanted, !recovering else { return }
         if engine == nil || !(engine?.isRunning ?? false) {
-            recoverEngine(reason: "engine stopped while streaming")
+            recoverEngine(reason: isStreaming ? "engine stopped while streaming" : "engine stopped before streaming")
             return
         }
         if let p = player, !p.isPlaying {
-            note("player not playing while streaming; play()")
+            note("player not playing; play()")
             p.play()
         }
     }
 
     @MainActor
     private func recoverEngine(reason: String) {
-        guard isStreaming, !recovering else { return }
+        guard sessionWanted, !recovering else { return }
         recovering = true
         defer { recovering = false }
         note("recover engine: \(reason) (eng=\(engine?.isRunning == true ? 1 : 0) play=\(player?.isPlaying == true ? 1 : 0) session=\(Self.sessionSummary()))")
         teardownEngineOnly()
         do {
-            try configureSession()
+            // Keep the session category and current output route untouched
+            // when they are already right: re-applying setCategory here would
+            // reset the earpiece/speaker override the user just chose.
+            let s = AVAudioSession.sharedInstance()
+            if s.category == .playAndRecord, s.mode == .voiceChat {
+                if callKitOwned {
+                    try? s.setActive(true)
+                } else {
+                    try s.setActive(true)
+                }
+            } else {
+                try configureSession()
+            }
             try startEngine()
-            note("recover ok: eng=\(engine?.isRunning == true ? 1 : 0) play=\(player?.isPlaying == true ? 1 : 0)")
+            applySpeakerRoute(reason: "recover")
+            note("recover ok: eng=\(engine?.isRunning == true ? 1 : 0) play=\(player?.isPlaying == true ? 1 : 0) route=[\(Self.routeSummary(s))]")
         } catch {
             let message = (error as? AudioStageError)?.errorDescription ?? Self.describe(error)
             note("recover failed: \(message) — will retry")
@@ -230,6 +252,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         stopStreams()
         generation += 1
         let gen = generation
+        sessionWanted = true
         errorText = nil
         lastHTTPStatus = 0
 
@@ -314,7 +337,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             let deadline = Date().addingTimeInterval(8.0)
             while gen == generation {
                 if isStreaming { return }
-                if !isRunning || errorText != nil { return }
+                if errorText != nil { return }
                 if Date() >= deadline { break }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
@@ -375,6 +398,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         do {
             try configureSession()
             try startEngine()
+            sessionWanted = true
             note("prewarm ok")
         } catch {
             let message = (error as? AudioStageError)?.errorDescription ?? Self.describe(error)
@@ -458,6 +482,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
 
     @MainActor
     private func stopInternal() {
+        sessionWanted = false
         stopStreams()
         stopEngine()
     }
@@ -848,7 +873,10 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
                 let v = Int16(bitPattern: lo | (hi << 8))
                 let a = abs(Int32(v))
                 if a > chunkPeak { chunkPeak = a }
-                dst[i] = Float(v) / 32768.0
+                // 8 kHz modem voice arrives quiet; lift it ~12 dB and soft-limit
+                // with tanh so loud peaks do not hard-clip.
+                let x = Float(v) * (downlinkGain / 32768.0)
+                dst[i] = tanhf(x)
             }
         }
         if chunkPeak > 0 {

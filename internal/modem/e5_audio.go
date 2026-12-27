@@ -308,11 +308,39 @@ func (a *e5Audio) logf(format string, args ...any) {
 }
 
 func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error) {
-	// Wait briefly for the vendor voice scene: the call may have just turned
-	// active and e5-voice-native applies the DSP profile at that moment.
+	// Wait for both the modem call state and the vendor voice scene: for an
+	// incoming call answered through CallKit the app requests audio while the
+	// device is still finishing ringing->active, so status.json can briefly
+	// report the scene active (or stale from the ringing profile) before the
+	// DSP switches to the call profile. Opening the taps in that window gets
+	// an immediate pcm_read EIO and a respawn storm, so require the call
+	// itself to be active, then re-check the scene after a short settle.
 	t0 := time.Now()
 	id := nextAudioID()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(6 * time.Second)
+	idOK := false
+	if cid, ok := e5CallID(callID); ok {
+		idOK = true
+		path := e5CallPrefix + cid
+		for {
+			if time.Now().After(deadline) {
+				audioDebugf("audio#%d call=%s call not active after %dms", id, callID, time.Since(t0).Milliseconds())
+				return nil, fmt.Errorf("%w: 通话尚未接通", ErrNoAudio)
+			}
+			if c, gone, ok := e.queryCall(ctx, path); gone {
+				audioDebugf("audio#%d call=%s call ended while waiting (+%dms)", id, callID, time.Since(t0).Milliseconds())
+				return nil, fmt.Errorf("%w: 通话已结束", ErrNoAudio)
+			} else if ok && c.State == "active" {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				audioDebugf("audio#%d call=%s cancelled while waiting call active (+%dms): %v", id, callID, time.Since(t0).Milliseconds(), ctx.Err())
+				return nil, ctx.Err()
+			case <-time.After(60 * time.Millisecond):
+			}
+		}
+	}
 	for {
 		if st, err := readE5VoiceState(); err == nil && st.Active {
 			audioDebugf("audio#%d call=%s voice scene active (+%dms)", id, callID, time.Since(t0).Milliseconds())
@@ -327,6 +355,21 @@ func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 			audioDebugf("audio#%d call=%s cancelled while waiting voice scene (+%dms): %v", id, callID, time.Since(t0).Milliseconds(), ctx.Err())
 			return nil, ctx.Err()
 		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	if idOK {
+		// Let the ringing->active DSP profile settle, then make sure both the
+		// call and the voice scene are still active before opening taps.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(120 * time.Millisecond):
+		}
+		c, gone, ok := e.queryCall(ctx, e5CallPrefix+strings.TrimPrefix(callID, e5CallPrefix))
+		st, serr := readE5VoiceState()
+		if gone || (ok && c.State != "active") || serr != nil || !st.Active {
+			audioDebugf("audio#%d call=%s not stable after settle (gone=%v state=%q voice=%v err=%v)", id, callID, gone, c.State, st.Active, serr)
+			return nil, fmt.Errorf("%w: 通话尚未稳定", ErrNoAudio)
 		}
 	}
 	a := &e5Audio{id: id, callID: callID, openedAt: time.Now(), saved: map[string]string{}, closed: make(chan struct{}), scratch: make([]byte, 4096)}
@@ -453,10 +496,13 @@ func (a *e5Audio) recycle(reason string) {
 	}
 	a.mu.Lock()
 	now := time.Now()
-	if now.Sub(a.lastRec) < 400*time.Millisecond {
+	if now.Sub(a.lastRec) < 600*time.Millisecond {
 		a.mu.Unlock()
+		// Another goroutine is already recycling the taps; let it finish
+		// instead of toggling the switches again (concurrent toggles leave
+		// the FE returning EINVAL on open).
 		a.logf("recycle(%s) throttled", reason)
-		time.Sleep(200 * time.Millisecond)
+		time.Sleep(120 * time.Millisecond)
 		return
 	}
 	a.lastRec = now
@@ -475,7 +521,10 @@ func (a *e5Audio) recycle(reason string) {
 	}
 	_ = amixerSet(e5SwitchCapC, "off")
 	_ = amixerSet(e5SwitchPCMPlay, "off")
-	time.Sleep(300 * time.Millisecond)
+	// Progressive delay: the DSP needs a moment to settle after a profile
+	// switch; hammering the switches every 400 ms wedges the voice scene.
+	delay := 350*time.Millisecond + time.Duration(min(stalls, 4))*150*time.Millisecond
+	time.Sleep(delay)
 	if a.isClosed() {
 		return
 	}
@@ -499,6 +548,7 @@ func (a *e5Audio) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	const stall = 1500 * time.Millisecond
+	missing := 0
 	for {
 		if len(a.buf) > 0 {
 			n := copy(p, a.buf)
@@ -512,24 +562,21 @@ func (a *e5Audio) Read(p []byte) (int, error) {
 		down := a.down
 		a.mu.Unlock()
 		if down == nil {
-			a.mu.Lock()
-			if a.down == nil && !a.isClosed() {
-				if d, err := startArecord(); err == nil {
-					a.down = d
-					a.logf("Read: respawned arecord")
-				}
+			// recycle() owns respawning (under voiceMu); never spawn a second
+			// arecord here, two concurrent taps make the FE return EINVAL.
+			missing++
+			if missing >= 6 {
+				missing = 0
+				a.recycle("downlink tap missing")
 			}
-			down = a.down
-			a.mu.Unlock()
-			if down == nil {
-				select {
-				case <-a.closed:
-					return 0, io.EOF
-				case <-time.After(100 * time.Millisecond):
-					continue
-				}
+			select {
+			case <-a.closed:
+				return 0, io.EOF
+			case <-time.After(50 * time.Millisecond):
+				continue
 			}
 		}
+		missing = 0
 		if f, ok := down.out.(interface{ SetReadDeadline(time.Time) error }); ok {
 			_ = f.SetReadDeadline(time.Now().Add(stall))
 		}
@@ -569,28 +616,28 @@ func (a *e5Audio) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 	total := 0
+	missing := 0
 	for total < len(p) {
 		if a.isClosed() {
 			return total, io.ErrClosedPipe
 		}
 		a.mu.Lock()
 		up := a.up
-		if up == nil && !a.isClosed() {
-			if u, err := startAplay(); err == nil {
-				a.up = u
-				up = u
-				a.logf("Write: respawned aplay")
-			}
-		}
 		a.mu.Unlock()
 		if up == nil {
+			missing++
+			if missing >= 6 {
+				missing = 0
+				a.recycle("uplink tap missing")
+			}
 			select {
 			case <-a.closed:
 				return total, io.ErrClosedPipe
-			case <-time.After(100 * time.Millisecond):
+			case <-time.After(50 * time.Millisecond):
 				continue
 			}
 		}
+		missing = 0
 		if f, ok := up.in.(interface{ SetWriteDeadline(time.Time) error }); ok {
 			_ = f.SetWriteDeadline(time.Now().Add(1200 * time.Millisecond))
 		}

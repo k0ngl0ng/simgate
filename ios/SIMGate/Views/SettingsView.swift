@@ -210,7 +210,7 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.8"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.9"
     }
 
     private var ringerStateText: String {

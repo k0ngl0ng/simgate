@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct KeypadView: View {
     @EnvironmentObject var model: AppModel
@@ -41,6 +42,13 @@ struct KeypadView: View {
                     }
                 }
                 .frame(height: 56)
+                .contextMenu {
+                    Button {
+                        pasteNumber()
+                    } label: {
+                        Label("粘贴号码", systemImage: "doc.on.clipboard")
+                    }
+                }
 
                 VStack(spacing: 14) {
                     ForEach(keys.indices, id: \.self) { row in
@@ -68,7 +76,28 @@ struct KeypadView: View {
             .padding(.horizontal, 24)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .navigationTitle("拨号键盘")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        pasteNumber()
+                    } label: {
+                        Label("粘贴", systemImage: "doc.on.clipboard")
+                    }
+                    .accessibilityLabel("粘贴剪贴板号码")
+                }
+            }
         }
+    }
+
+    /// Insert the clipboard text as dialable digits (also reachable by
+    /// long-pressing the number display). Reading the pasteboard on an
+    /// explicit user action keeps the iOS paste prompt a one-tap confirm.
+    private func pasteNumber() {
+        guard let raw = UIPasteboard.general.string, !raw.isEmpty else { return }
+        let cleaned = AppModel.normalizedDialNumber(raw)
+        guard !cleaned.isEmpty else { return }
+        let combined = number.isEmpty ? cleaned : number + cleaned
+        number = String(combined.prefix(32))
     }
 
     private func keyButton(_ digit: String, _ letters: String) -> some View {

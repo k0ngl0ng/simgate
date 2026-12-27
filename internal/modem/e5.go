@@ -308,6 +308,18 @@ func (e *E5) ListSMS(ctx context.Context) ([]SMS, error) {
 
 var e5NumberRE = regexp.MustCompile(`^\+?[0-9*#]{3,32}$`)
 
+// normalizeDialNumber strips formatting copied from contacts or the clipboard
+// (spaces, dashes, dots, parentheses) so "138 2559 2001" dials as
+// "13825592001" instead of failing validation.
+func normalizeDialNumber(number string) string {
+	number = strings.TrimSpace(number)
+	replacer := strings.NewReplacer(
+		" ", "", "\t", "", "\u00a0", "", "\u3000", "",
+		"-", "", "(", "", ")", "", ".", "",
+	)
+	return replacer.Replace(number)
+}
+
 // SendSMS submits text through e5-sms (Unisoc per-SIM PDU command E5SMS). The
 // body goes through a temporary file so it is never quoted on a command line.
 func (e *E5) SendSMS(ctx context.Context, to, text string) (SMS, error) {
@@ -567,7 +579,7 @@ var e5CallIDRE = regexp.MustCompile(`/Call/(\d+)`)
 func (e *E5) Dial(ctx context.Context, number string) (Call, error) {
 	ctx, cancel := detach(ctx, 25*time.Second)
 	defer cancel()
-	number = strings.TrimSpace(number)
+	number = normalizeDialNumber(number)
 	if !e5NumberRE.MatchString(number) {
 		return Call{}, errors.New("invalid phone number")
 	}
