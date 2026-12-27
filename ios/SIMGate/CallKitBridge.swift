@@ -18,6 +18,8 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     var onAnswer: ((String) -> Void)?
     /// Called when the user ends/declines from the system call UI.
     var onEnd: ((String) -> Void)?
+    /// System accepted the report (the system incoming UI is now in charge).
+    var onReportAccepted: ((String) -> Void)?
     /// Reporting failed (e.g. CallKit unavailable): fall back to notifications.
     var onReportFailed: ((String, String?) -> Void)?
 
@@ -65,13 +67,17 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         update.supportsUngrouping = false
         update.supportsDTMF = false
         provider.reportNewIncomingCall(with: uuid, update: update) { [weak self] error in
-            guard let self, let error else { return }
-            let message = error.localizedDescription
-            self.lock.lock()
-            self.reportedUUIDs[callID] = nil
-            self.callIDByUUID[uuid] = nil
-            self.lock.unlock()
-            DispatchQueue.main.async { self.onReportFailed?(callID, message) }
+            guard let self else { return }
+            if let error {
+                let message = error.localizedDescription
+                self.lock.lock()
+                self.reportedUUIDs[callID] = nil
+                self.callIDByUUID[uuid] = nil
+                self.lock.unlock()
+                DispatchQueue.main.async { self.onReportFailed?(callID, message) }
+            } else {
+                DispatchQueue.main.async { self.onReportAccepted?(callID) }
+            }
         }
         return true
     }

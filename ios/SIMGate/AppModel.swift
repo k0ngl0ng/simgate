@@ -97,6 +97,10 @@ final class AppModel: ObservableObject {
     private var hangingUpIDs: Set<String> = []
 
     private var isAppActive = true
+    /// CallKit reports waiting for the system's accept/refuse callback, plus
+    /// the per-call watchdog that falls back locally if CallKit never answers.
+    private var callKitPending: Set<String> = []
+    private var callKitWatchdogs: [String: Task<Void, Never>] = [:]
     private var booted = false
 
     // Contacts bookkeeping
@@ -158,11 +162,11 @@ final class AppModel: ObservableObject {
         CallKitBridge.shared.onEnd = { [weak self] id in
             Task { @MainActor in self?.systemEndedCall(id) }
         }
+        CallKitBridge.shared.onReportAccepted = { [weak self] id in
+            Task { @MainActor in self?.systemIncomingAccepted(id) }
+        }
         CallKitBridge.shared.onReportFailed = { [weak self] id, message in
-            Task { @MainActor in
-                self?.callKitError = message
-                self?.fallbackIncomingAlert(id)
-            }
+            Task { @MainActor in self?.systemIncomingFailed(id, message: message) }
         }
     }
 
@@ -539,6 +543,7 @@ final class AppModel: ObservableObject {
         if let f = newFocus, f.state == "ringing", f.dir == "in" {
             if ringingCallID != f.id {
                 if let old = ringingCallID {
+                    clearCallKitPending(old)
                     Notifier.shared.cancelIncomingCall(old)
                     CallKitBridge.shared.endCall(callID: old, reason: .answeredElsewhere)
                 }
@@ -556,6 +561,7 @@ final class AppModel: ObservableObject {
             }
         } else if let old = ringingCallID {
             ringingCallID = nil
+            clearCallKitPending(old)
             ringer.stop()
             Notifier.shared.cancelIncomingCall(old)
             if newFocus == nil || newFocus?.state != "active" {
@@ -580,21 +586,43 @@ final class AppModel: ObservableObject {
     }
 
     /// Show the system CallKit incoming-call screen (full screen, system
-    /// ringtone). Falls back to the local ringtone + reminder notifications
-    /// when CallKit cannot take the call.
+    /// ringtone). Our own ringtone keeps running as a safety net until the
+    /// system confirms the report; if CallKit refuses, times out, or the app
+    /// is in an unusable state, the local ringtone + reminder notifications
+    /// take over so an incoming call is never silent.
     private func presentSystemIncoming(_ call: Call) {
-        if useSystemCallUI,
-           CallKitBridge.shared.reportIncoming(callID: call.id,
-                                               number: call.number,
-                                               callerName: contactName(for: call.number)) {
-            ringer.stop()
-            Notifier.shared.cancelIncomingCall(call.id)
-        } else {
-            // CallKit disabled (e.g. mainland-China region phone where the
-            // system incoming UI does not appear) or refused synchronously:
-            // ring ourselves in the background and post reminder banners;
-            // tapping one opens the app's full-screen incoming screen.
+        guard useSystemCallUI else {
             presentLocalIncoming(call)
+            return
+        }
+        if CallKitBridge.shared.isManaging(callID: call.id) {
+            // Already reported to CallKit. If the report is still pending the
+            // local ringtone is already running; once accepted the system UI
+            // owns the alert and our ringer/notifications are stopped.
+            if !callKitPending.contains(call.id) {
+                ringer.stop()
+                Notifier.shared.cancelIncomingCall(call.id)
+            }
+            return
+        }
+        let reporting = CallKitBridge.shared.reportIncoming(
+            callID: call.id, number: call.number, callerName: contactName(for: call.number))
+        guard reporting else {
+            presentLocalIncoming(call)
+            return
+        }
+        // Report submitted: keep ringing locally and schedule a watchdog in
+        // case the system never calls back (e.g. CallKit silently ignored).
+        callKitPending.insert(call.id)
+        ringer.start()
+        callKitWatchdogs[call.id]?.cancel()
+        callKitWatchdogs[call.id] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.callKitPending.contains(call.id) else { return }
+                self.systemIncomingFailed(call.id, message: "系统来电界面超时未响应")
+            }
         }
     }
 
@@ -605,13 +633,41 @@ final class AppModel: ObservableObject {
                                            callerName: contactName(for: call.number))
     }
 
-    /// CallKit refused the report asynchronously: fall back to the local
-    /// ringtone + notifications so the call is still noticed.
-    private func fallbackIncomingAlert(_ callID: String) {
-        guard ringingCallID == callID, !isAppActive else { return }
-        if let c = calls.first(where: { $0.id == callID }) ?? callInfoMap[callID] {
+    /// CallKit accepted the report: stop our own ringtone/notifications and
+    /// let the system incoming UI drive the call.
+    private func systemIncomingAccepted(_ callID: String) {
+        clearCallKitPending(callID)
+        callKitError = nil
+        guard ringingCallID == callID else {
+            // The call ended (or changed) while the report was in flight.
+            CallKitBridge.shared.endCall(callID: callID, reason: .remoteEnded)
+            return
+        }
+        ringer.stop()
+        Notifier.shared.cancelIncomingCall(callID)
+    }
+
+    /// CallKit refused the report (or never answered): always fall back to
+    /// our ringtone + reminder notifications unless the phone is genuinely
+    /// foreground-active with the in-app incoming screen already on display.
+    private func systemIncomingFailed(_ callID: String, message: String?) {
+        clearCallKitPending(callID)
+        if let message, !message.isEmpty { callKitError = message }
+        guard ringingCallID == callID else { return }
+        guard let c = calls.first(where: { $0.id == callID && $0.state == "ringing" && $0.dir == "in" })
+                ?? callInfoMap[callID] else { return }
+        if UIApplication.shared.applicationState == .active, callScreenPresented {
+            // Foreground with the app's own incoming screen visible: make
+            // sure it is actually ringing.
+            ringer.start()
+        } else {
             presentLocalIncoming(c)
         }
+    }
+
+    private func clearCallKitPending(_ callID: String) {
+        callKitPending.remove(callID)
+        callKitWatchdogs.removeValue(forKey: callID)?.cancel()
     }
 
     /// The user ended/declined the call from the system CallKit UI.
@@ -624,6 +680,7 @@ final class AppModel: ObservableObject {
     }
 
     private func finishCall(_ call: Call) {
+        clearCallKitPending(call.id)
         Notifier.shared.cancelIncomingCall(call.id)
         CallKitBridge.shared.endCall(callID: call.id)
         guard !historyRecorded.contains(call.id) else { return }
@@ -1052,6 +1109,7 @@ final class AppModel: ObservableObject {
             if on {
                 presentSystemIncoming(c)
             } else {
+                clearCallKitPending(id)
                 CallKitBridge.shared.endCall(callID: id, reason: .answeredElsewhere)
                 presentLocalIncoming(c)
             }
