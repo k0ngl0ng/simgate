@@ -115,6 +115,31 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         provider.reportCall(with: uuid, endedAt: nil, reason: reason)
     }
 
+    /// Number of calls CallKit currently knows about (diagnostics).
+    var reportedCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return reportedUUIDs.count
+    }
+
+    /// End every reported CallKit call except `callID`. A stale report left
+    /// over from an earlier call keeps the system call UI around and can make
+    /// the system treat the audio session as owned by another call, which
+    /// surfaces as OSStatus 560557684 ('!int') when we try to activate it.
+    func endCalls(except callID: String, reason: CXCallEndedReason = .answeredElsewhere) {
+        lock.lock()
+        let stale = reportedUUIDs.filter { $0.key != callID }
+        for (id, uuid) in stale {
+            reportedUUIDs[id] = nil
+            callIDByUUID[uuid] = nil
+            connectedUUIDs.remove(uuid)
+        }
+        lock.unlock()
+        for (_, uuid) in stale {
+            provider.reportCall(with: uuid, endedAt: nil, reason: reason)
+        }
+    }
+
     func isManaging(callID: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }

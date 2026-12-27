@@ -1,6 +1,27 @@
 import Foundation
 import AVFoundation
 import Security
+import UIKit
+
+/// One line in the in-app call-audio diagnostic log (设置 → 通话音频).
+struct AudioLogEntry: Identifiable {
+    let id = UUID()
+    let time: Date
+    let text: String
+}
+
+/// Error from one named setup step (category / activation / engine start).
+/// Carries the underlying OSStatus so the call screen and the diagnostic log
+/// show exactly which step failed. 560557684 ('!int',
+/// AVAudioSessionErrorCodeCannotInterruptOthers) is what iOS returns when
+/// another audio owner blocks the session from activating.
+struct AudioStageError: LocalizedError {
+    let stage: String
+    let underlying: Error
+    var errorDescription: String? {
+        "\(stage)失败：" + CallAudio.describe(underlying)
+    }
+}
 
 /// Two-way PCM audio for one active call.
 ///
@@ -18,7 +39,11 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     @Published var isMuted = false
     @Published var speakerOn = false
     @Published var errorText: String?
+    /// Ring buffer of the last ~80 audio setup/stream events, shown in
+    /// Settings → 通话音频 so a failed call can be diagnosed on-device.
+    @Published private(set) var log: [AudioLogEntry] = []
     private(set) var lastHTTPStatus = 0
+    private static let logLimit = 80
 
     private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 8000,
                                           channels: 1, interleaved: true)!
@@ -39,10 +64,62 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private let micLock = NSLock()
     private var micSamples: [Int16] = []
     private var mutedFlag = false
+    private var micPeak: Int32 = 0
 
     private let downLock = NSLock()
     private var carry = Data()
     private var pendingDownFrames = 0
+    private var dlBytes = 0
+    private var dlChunks = 0
+    private var dlPeak: Int32 = 0
+    private var dlStatAt = Date()
+    private var dlFirstLogged = false
+
+    // MARK: - Diagnostics
+
+    @MainActor
+    func note(_ text: String) {
+        log.append(AudioLogEntry(time: Date(), text: text))
+        if log.count > Self.logLimit {
+            log.removeFirst(log.count - Self.logLimit)
+        }
+    }
+
+    nonisolated private func noteAsync(_ text: String) {
+        Task { @MainActor in
+            self.note(text)
+        }
+    }
+
+    static func describe(_ error: Error) -> String {
+        let ns = error as NSError
+        var s = ns.localizedDescription
+        if ns.domain == NSOSStatusErrorDomain {
+            let code = ns.code
+            let bytes: [UInt8] = [
+                UInt8((code >> 24) & 0xFF), UInt8((code >> 16) & 0xFF),
+                UInt8((code >> 8) & 0xFF), UInt8(code & 0xFF),
+            ]
+            let fourcc = String(bytes: bytes, encoding: .ascii) ?? ""
+            s += String(format: " (OSStatus %d '%@')", code, fourcc)
+        }
+        return s
+    }
+
+    static func sessionSummary(_ s: AVAudioSession = .sharedInstance()) -> String {
+        let outs = s.currentRoute.outputs.map { "\($0.portType.rawValue)/\($0.portName)" }.joined(separator: ",")
+        let ins = s.currentRoute.inputs.map { "\($0.portType.rawValue)/\($0.portName)" }.joined(separator: ",")
+        return "cat=\(s.category.rawValue) mode=\(s.mode.rawValue) opt=\(s.categoryOptions.rawValue) sr=\(Int(s.sampleRate)) out=[\(outs)] in=[\(ins)] vol=\(String(format: "%.2f", s.outputVolume)) other=\(s.isOtherAudioPlaying ? 1 : 0)"
+    }
+
+    private static func appStateLabel(_ st: UIApplication.State) -> String {
+        switch st {
+        case .active: return "foreground"
+        case .inactive: return "inactive"
+        case .background: return "background"
+        @unknown default: return "unknown"
+        }
+    }
 
     // MARK: - Lifecycle
 
@@ -58,38 +135,62 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         errorText = nil
         lastHTTPStatus = 0
 
+        note("start call=\(callID) gen=\(gen) app=\(Self.appStateLabel(UIApplication.shared.applicationState)) prewarmed=\(engine?.isRunning == true ? 1 : 0) ckReported=\(CallKitBridge.shared.reportedCount) speaker=\(speakerOn ? 1 : 0)")
+        note("before: " + Self.sessionSummary())
+
         let granted = await requestMicPermission()
         guard gen == generation else { return }
         guard granted else {
+            note("mic permission=0")
             errorText = "麦克风权限被拒绝，请到系统设置中允许 SIMGate 使用麦克风"
             lastHTTPStatus = 403
             return
         }
         guard gen == generation else { return }
+        note("mic permission=1")
 
         var callKitManaged = CallKitBridge.shared.isManaging(callID: callID)
         if callKitManaged {
             let active = await CallKitBridge.shared.waitForAudioSessionActivation()
             guard gen == generation else { return }
+            note("callkit audio active=\(active ? 1 : 0)")
             if !active { callKitManaged = false }
         }
 
         do {
-            if engine == nil || !isRunning {
+            if engine == nil || !(engine?.isRunning ?? false) {
+                if engine != nil || isRunning {
+                    note("prewarmed engine no longer running; rebuilding")
+                }
                 if !callKitManaged {
                     try configureSession()
                 }
                 try startEngine()
             } else {
-                // Prewarmed engine: refresh the session and drop microphone
-                // samples captured before the call became active.
+                // Prewarmed engine: only re-assert the session when something
+                // changed it since prewarm. Re-applying setCategory to the
+                // already-configured session while the engine renders can make
+                // the engine stop (configuration change) and leave the call
+                // silent even though HTTP streaming is up.
                 if !callKitManaged {
-                    try? configureSession()
+                    let s = AVAudioSession.sharedInstance()
+                    if s.category != .playAndRecord || s.mode != .voiceChat {
+                        note("session changed since prewarm; reconfiguring")
+                        try configureSession()
+                    } else {
+                        do {
+                            try s.setActive(true)
+                        } catch {
+                            note("re-setActive failed: " + Self.describe(error))
+                            try configureSession()
+                        }
+                    }
                 }
                 micLock.lock()
                 micSamples.removeAll(keepingCapacity: true)
                 micLock.unlock()
                 player?.play()
+                note("reuse prewarmed engine (player playing=\(player?.isPlaying == true ? 1 : 0))")
             }
             startDownlink(api: api, callID: callID)
             // The device waits up to ~3 s for the vendor voice scene to become
@@ -105,12 +206,17 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             }
             guard gen == generation else { return }
             if !isStreaming {
-                if errorText == nil { errorText = "通话音频连接超时" }
+                if errorText == nil {
+                    errorText = "通话音频连接超时"
+                    note("timeout: no downlink response within 8s")
+                }
                 lastHTTPStatus = 0
                 stopInternal()
             }
         } catch {
-            errorText = "音频启动失败：\(error.localizedDescription)"
+            let message = (error as? AudioStageError)?.errorDescription ?? Self.describe(error)
+            note("FAILED: \(message)")
+            errorText = "音频启动失败：\(message)"
             lastHTTPStatus = 0
             stopInternal()
         }
@@ -119,7 +225,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     @MainActor
     func stop() {
         generation += 1
+        note("stop")
         stopInternal()
+        errorText = nil
     }
 
     /// Start the voice session and engine ahead of time so an outgoing call
@@ -127,13 +235,17 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     /// reuses the running engine and clears the pre-call microphone frames.
     @MainActor
     func prewarm() async {
+        errorText = nil
         guard engine == nil, !isRunning else { return }
         let granted = await requestMicPermission()
         guard granted, engine == nil, !isRunning else { return }
         do {
             try configureSession()
             try startEngine()
+            note("prewarm ok")
         } catch {
+            let message = (error as? AudioStageError)?.errorDescription ?? Self.describe(error)
+            note("prewarm failed: \(message) | " + Self.sessionSummary())
             // start() will retry and report when the call becomes active.
         }
     }
@@ -141,13 +253,22 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     @MainActor
     private func configureSession() throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
-        try session.setActive(true)
+        do {
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+        } catch {
+            throw AudioStageError(stage: "设置音频会话类别", underlying: error)
+        }
+        do {
+            try session.setActive(true)
+        } catch {
+            throw AudioStageError(stage: "激活音频会话", underlying: error)
+        }
         if speakerOn {
             try? session.overrideOutputAudioPort(.speaker)
         } else {
             try? session.overrideOutputAudioPort(.none)
         }
+        note("configured: " + Self.sessionSummary(session))
     }
 
     /// Tear down the HTTP streams only, keeping a running audio engine.
@@ -164,6 +285,11 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         downLock.lock()
         carry.removeAll(keepingCapacity: false)
         pendingDownFrames = 0
+        dlBytes = 0
+        dlChunks = 0
+        dlPeak = 0
+        dlFirstLogged = false
+        dlStatAt = Date()
         downLock.unlock()
     }
 
@@ -254,15 +380,23 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         input.installTap(onBus: 0, bufferSize: 1024, format: hw) { [weak self] buffer, _ in
             self?.handleInput(buffer)
         }
+        let outFmt = engine.outputNode.outputFormat(forBus: 0)
+        note("engine: hw in sr=\(Int(hw.sampleRate)) ch=\(hw.channelCount), out sr=\(Int(outFmt.sampleRate)) ch=\(outFmt.channelCount)")
         engine.prepare()
-        try engine.start()
+        do {
+            try engine.start()
+        } catch {
+            throw AudioStageError(stage: "启动音频引擎", underlying: error)
+        }
         player.play()
         self.engine = engine
         self.player = player
         micLock.lock()
         micSamples.removeAll(keepingCapacity: true)
+        micPeak = 0
         micLock.unlock()
         isRunning = true
+        note("engine started (running=\(engine.isRunning ? 1 : 0) player=\(player.isPlaying ? 1 : 0))")
     }
 
     private func handleInput(_ buffer: AVAudioPCMBuffer) {
@@ -286,16 +420,30 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         guard out.frameLength > 0, let channels = out.int16ChannelData else { return }
         let ptr = channels[0]
         let count = Int(out.frameLength)
+        var peak: Int32 = 0
+        for i in 0..<count {
+            let v = abs(Int32(ptr[i]))
+            if v > peak { peak = v }
+        }
         micLock.lock()
         if mutedFlag {
             micSamples.append(contentsOf: [Int16](repeating: 0, count: count))
         } else {
             micSamples.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
+            if peak > micPeak { micPeak = peak }
         }
         if micSamples.count > 16000 {   // cap at 2 s
             micSamples.removeFirst(micSamples.count - 16000)
         }
         micLock.unlock()
+    }
+
+    private func takeMicPeak() -> Int32 {
+        micLock.lock()
+        defer { micLock.unlock() }
+        let p = micPeak
+        micPeak = 0
+        return p
     }
 
     private func takeUplinkChunk() -> [Int16] {
@@ -361,6 +509,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     @MainActor
     private func handleDownlinkResponse(_ code: Int, api: APIClient, callID: String) {
         lastHTTPStatus = code
+        note("downlink HTTP \(code)")
         guard code == 200 else { return }
         isStreaming = true
         ensureUplink(api: api, callID: callID)
@@ -380,12 +529,17 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
                 }
             }
         }
+        let reason = err.map { Self.describe($0) } ?? "eof"
+        let st = "dl=\(dlBytes)B chunks=\(dlChunks) err=\(reason)"
+        note("downlink finished: \(st)")
         // Stream ended: call ended on the device, or a network error occurred.
         stopInternal()
     }
 
     private func handleDownlink(_ data: Data) {
         guard !data.isEmpty else { return }
+        var first = false
+        var statLine: String?
         downLock.lock()
         carry.append(data)
         if pendingDownFrames > 12000 {          // > 1.5 s backlog: drop stale audio
@@ -393,9 +547,25 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             downLock.unlock()
             return
         }
+        dlBytes += data.count
+        dlChunks += 1
+        if !dlFirstLogged {
+            dlFirstLogged = true
+            first = true
+        }
+        let now = Date()
+        if now.timeIntervalSince(dlStatAt) >= 2.0 {
+            let eng = engine?.isRunning == true ? 1 : 0
+            let ply = player?.isPlaying == true ? 1 : 0
+            statLine = "dl \(dlBytes)B/\(dlChunks)ch pending=\(pendingDownFrames)f peak=\(dlPeak) eng=\(eng) play=\(ply)"
+            dlStatAt = now
+            dlPeak = 0
+        }
         let usable = carry.count - (carry.count % 2)
         if usable <= 0 {
             downLock.unlock()
+            if first { noteAsync("first downlink chunk \(data.count)B (no frame yet)") }
+            if let statLine { noteAsync(statLine) }
             return
         }
         let chunk = carry.prefix(usable)
@@ -403,6 +573,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         let frames = usable / 2
         pendingDownFrames += frames
         downLock.unlock()
+
+        if first { noteAsync("first downlink chunk \(data.count)B") }
+        if let statLine { noteAsync(statLine) }
 
         guard let player else {
             downLock.lock()
@@ -419,13 +592,21 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         }
         buf.frameLength = AVAudioFrameCount(frames)
         let dst = channels[0]
+        var chunkPeak: Int32 = 0
         chunk.withUnsafeBytes { raw in
             for i in 0..<frames {
                 let lo = UInt16(raw[i * 2])
                 let hi = UInt16(raw[i * 2 + 1])
                 let v = Int16(bitPattern: lo | (hi << 8))
+                let a = abs(Int32(v))
+                if a > chunkPeak { chunkPeak = a }
                 dst[i] = Float(v) / 32768.0
             }
+        }
+        if chunkPeak > 0 {
+            downLock.lock()
+            if chunkPeak > dlPeak { dlPeak = chunkPeak }
+            downLock.unlock()
         }
         player.scheduleBuffer(buf, at: nil, options: [], completionCallbackType: .dataConsumed) { [weak self] _ in
             guard let self else { return }
@@ -443,6 +624,10 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         uplinkTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             var next = DispatchTime.now().uptimeNanoseconds
+            var ok = 0
+            var fail = 0
+            var lastErr = ""
+            var lastStat = DispatchTime.now().uptimeNanoseconds
             while !Task.isCancelled {
                 let chunk = self.takeUplinkChunk()
                 do {
@@ -450,8 +635,17 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
                     req.httpBody = CallAudio.pcmData(from: chunk)
                     req.timeoutInterval = 6
                     _ = try await api.session.data(for: req)
+                    ok += 1
                 } catch {
                     if Task.isCancelled { break }
+                    fail += 1
+                    lastErr = CallAudio.describe(error)
+                }
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                if nowNs - lastStat >= 2_000_000_000 {
+                    let peak = self.takeMicPeak()
+                    self.noteAsync("ul ok=\(ok) fail=\(fail) micPeak=\(peak)\(lastErr.isEmpty ? "" : " lastErr=\(lastErr)")")
+                    lastStat = nowNs
                 }
                 next = next &+ 80_000_000
                 let now = DispatchTime.now().uptimeNanoseconds

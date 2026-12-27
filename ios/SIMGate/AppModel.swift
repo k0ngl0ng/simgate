@@ -895,11 +895,20 @@ final class AppModel: ObservableObject {
         audioCallID = call.id
         audioNotice = nil
         keepAlive.pause()
+        // A stale CallKit report from an earlier call keeps the system call
+        // UI alive and can make the system treat the audio session as held by
+        // another call, surfacing as OSStatus 560557684 ('!int') when we
+        // activate it. End anything still reported before starting audio.
+        CallKitBridge.shared.endCalls(except: call.id)
         audioTask?.cancel()
         audioTask = Task { [weak self] in
             guard let self, let api = self.api else { return }
-            for attempt in 0..<5 {
-                if Task.isCancelled { return }
+            // Keep trying for most of the first 12 s of the call: an
+            // activation can fail transiently ('!int') right after a previous
+            // CallKit-managed session deactivates, and the device side may
+            // need a moment to open its voice taps.
+            let deadline = Date().addingTimeInterval(12)
+            while !Task.isCancelled {
                 if self.focusCall?.id != call.id || self.focusCall?.state != "active" { return }
                 if self.callAudio.isStreaming { return }
                 await self.callAudio.start(api: api, callID: call.id)
@@ -908,17 +917,18 @@ final class AppModel: ObservableObject {
                     self.audioUnavailableCallID = call.id
                     return
                 }
-                if attempt < 4 {
-                    try? await Task.sleep(nanoseconds: 300_000_000)
-                }
+                if Date() >= deadline { break }
+                try? await Task.sleep(nanoseconds: 400_000_000)
             }
+            if Task.isCancelled { return }
             if self.audioCallID == call.id && !self.callAudio.isStreaming {
                 self.audioUnavailableCallID = call.id
-                if self.callAudio.errorText == nil {
-                    let status = self.callAudio.lastHTTPStatus
-                    self.audioNotice = status == 501
-                        ? "设备暂时无法建立通话音频（语音通道未就绪）"
-                        : "无法建立通话音频，请检查局域网连接"
+                if let err = self.callAudio.errorText, !err.isEmpty {
+                    self.audioNotice = err
+                } else if self.callAudio.lastHTTPStatus == 501 {
+                    self.audioNotice = "设备暂时无法建立通话音频（语音通道未就绪）"
+                } else {
+                    self.audioNotice = "无法建立通话音频，请检查局域网连接"
                 }
                 self.audioTask = nil
             }

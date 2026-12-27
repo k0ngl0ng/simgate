@@ -210,7 +210,7 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.5"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.7.6"
     }
 
     private var ringerStateText: String {
@@ -455,6 +455,21 @@ struct AudioDiagnosticsView: View {
                 }
             }
 
+            Section("音频日志（最近 40 条，复现后在此截图）") {
+                if model.callAudio.log.isEmpty {
+                    Text("暂无记录")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(Array(model.callAudio.log.suffix(40))) { e in
+                        Text("\(Self.clock.string(from: e.time)) \(e.text)")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.primary)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+
             Section {
                 Text("通话时 App 通过 /api/v1/audio/out 拉取对方声音，并把麦克风声音按 80 ms 一包 POST 到 /api/v1/audio/in。设备端没有可用音频通路时接口返回 501，此时只能控制通话、听不到声音。")
                     .font(.footnote)
@@ -472,6 +487,12 @@ struct AudioDiagnosticsView: View {
             Text(value).foregroundColor(.secondary)
         }
     }
+
+    private static let clock: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
 
     private var micPermissionText: String {
         switch AVAudioSession.sharedInstance().recordPermission {
