@@ -123,6 +123,12 @@ final class AppModel: ObservableObject {
     private var historyRecorded: Set<String> = []
     private var declinedIDs: Set<String> = []
     private var ringingCallID: String?
+    /// In-app answered calls (id → tap time). A stale /status poll or SSE
+    /// snapshot that still says "ringing" is overridden to "active" for a
+    /// short grace window so the UI does not flip back to the incoming-call
+    /// screen (and tear down the audio that just started) before the device
+    /// acknowledges the answer.
+    private var answeredAt: [String: Date] = [:]
     private var hangingUpIDs: Set<String> = []
 
     private var isAppActive = true
@@ -829,7 +835,21 @@ final class AppModel: ObservableObject {
     }
 
     private func applyCalls(_ list: [Call]) {
-        let live = list.filter { Self.rank($0.state) > 0 }
+        let now = Date()
+        var live = list.filter { Self.rank($0.state) > 0 }
+        if !answeredAt.isEmpty {
+            for i in live.indices {
+                let id = live[i].id
+                guard let t = answeredAt[id] else { continue }
+                if now.timeIntervalSince(t) > 12 {
+                    answeredAt.removeValue(forKey: id)
+                } else if live[i].state == "ringing" {
+                    live[i].state = "active"
+                } else if live[i].state != "active" {
+                    answeredAt.removeValue(forKey: id)
+                }
+            }
+        }
         var liveByID: [String: Call] = [:]
         for c in live { liveByID[c.id] = c }
 
@@ -1044,6 +1064,7 @@ final class AppModel: ObservableObject {
         clearCallKitPending(call.id)
         Notifier.shared.cancelIncomingCall(call.id)
         CallKitBridge.shared.endCall(callID: call.id)
+        answeredAt.removeValue(forKey: call.id)
         guard !historyRecorded.contains(call.id) else { return }
         historyRecorded.insert(call.id)
         let meta = callInfoMap[call.id] ?? call
@@ -1348,6 +1369,7 @@ final class AppModel: ObservableObject {
             ringer.stop()
             Notifier.shared.cancelIncomingCall(id)
         }
+        answeredAt[id] = Date()
         if let idx = calls.firstIndex(where: { $0.id == id }) {
             calls[idx].state = "active"
             applyCalls(calls)
@@ -1361,6 +1383,7 @@ final class AppModel: ObservableObject {
                     // Caller gave up before the answer reached the modem.
                     self.clearLocalCall(id)
                 } else {
+                    self.answeredAt.removeValue(forKey: id)
                     self.lastError = "接听失败：\(Self.shortError(error))"
                 }
             }
@@ -1370,6 +1393,7 @@ final class AppModel: ObservableObject {
     func decline(_ id: String) {
         CallKitBridge.shared.endCall(callID: id, reason: .declinedElsewhere)
         declinedIDs.insert(id)
+        answeredAt.removeValue(forKey: id)
         if ringingCallID == id {
             ringingCallID = nil
             ringer.stop()
@@ -1411,6 +1435,7 @@ final class AppModel: ObservableObject {
     /// known to be over: hangup succeeded, or the device says it is gone).
     private func clearLocalCall(_ id: String) {
         CallKitBridge.shared.endCall(callID: id)
+        answeredAt.removeValue(forKey: id)
         if ringingCallID == id {
             ringingCallID = nil
             ringer.stop()
@@ -1470,6 +1495,7 @@ final class AppModel: ObservableObject {
             connectedForCall = [:]
             historyRecorded = []
             declinedIDs = []
+            answeredAt = [:]
             knownSMSIDs = []
             smsInitialized = false
             audioCallID = nil

@@ -66,10 +66,15 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
 
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
-    /// Stateful 8 kHz downsampler fed by the input tap (guarded by micLock).
-    /// Replaced an AVAudioConverter that latched end-of-stream after the first
-    /// buffer: every later convert returned 0 frames, so `convErr == tap`
-    /// and the uplink carried only silence while downlink played fine.
+    /// Stateful 8 kHz downsampler fed by the input tap (guarded by micLock):
+    /// a windowed-sinc FIR low-pass at the tap rate (flat to ~3 kHz, -50 dB
+    /// at 4 kHz, so nothing above 4 kHz folds back when decimating) followed
+    /// by fractional linear interpolation at 8 kHz. Replaced an AVAudioConverter
+    /// that latched end-of-stream after the first buffer (convErr == tap), and
+    /// a plain 6-tap boxcar whose stopband was only ~10 dB.
+    private var firHist: [Float] = []
+    private var firTaps: [Float] = []
+    private var firRate: Double = 0
     private var rsTail: [Float] = []
     private var rsPos: Double = 0
     private var downSession: URLSession?
@@ -94,6 +99,16 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     /// Adaptive downlink gain state (guarded by downLock).
     private var dlEnv: Float = 0
     private var dlGain: Float = 2.0
+    /// Downlink jitter buffer (guarded by downLock): the device streams 8 kHz
+    /// PCM in 40 ms chunks, so scheduling each chunk the moment it arrives
+    /// leaves only 40-80 ms of playout cushion — any Wi-Fi/device hiccup
+    /// starves the player and the receiver pops (audible clicks in the
+    /// earpiece, also leaking into the mic). Hold ~200 ms before the first
+    /// schedule, then keep that much queued ahead of playout.
+    private var dlReady: [AVAudioPCMBuffer] = []
+    private var dlPrebuffering = true
+    private var dlFirstInAt: Date?
+    private let dlJitterFrames = 1600          // 200 ms @ 8 kHz
 
     // Audio v2 (encrypted frames, see AudioFrame.swift). Keys are derived per
     // call from the bearer token; txPrefix is random per session.
@@ -564,6 +579,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         downLock.lock()
         carry.removeAll(keepingCapacity: false)
         encBuf.removeAll(keepingCapacity: false)
+        dlReady.removeAll(keepingCapacity: false)
+        dlPrebuffering = true
+        dlFirstInAt = nil
         pendingDownFrames = 0
         dlBytes = 0
         dlChunks = 0
@@ -591,6 +609,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         engine = nil
         player = nil
         micLock.lock()
+        firHist.removeAll(keepingCapacity: false)
+        firTaps.removeAll(keepingCapacity: false)
+        firRate = 0
         rsTail.removeAll(keepingCapacity: false)
         rsPos = 0
         micSamples.removeAll(keepingCapacity: false)
@@ -953,6 +974,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             throw NSError(domain: "SIMGate", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "没有可用的麦克风输入"])
         }
+        let taps = Self.lowpassTaps(rate: Double(hw.sampleRate))
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: hw) { [weak self] buffer, _ in
             self?.handleInput(buffer)
@@ -983,6 +1005,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         }
         micLock.lock()
         micSamples.removeAll(keepingCapacity: true)
+        firTaps = taps
+        firRate = Double(hw.sampleRate)
+        firHist = [Float](repeating: 0, count: max(0, taps.count - 1))
         rsTail.removeAll(keepingCapacity: true)
         rsPos = 0
         micPeak = 0
@@ -1022,48 +1047,60 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
 
-        // Resample the tap buffer to 8 kHz with a boxcar (area average)
-        // window. For 48 kHz hardware this averages 6 input samples per
-        // output sample, which also keeps aliasing out of the 8 kHz band.
-        // The loop carries its sub-sample position across buffers, so no
-        // converter state can go stale mid-call.
+        // Band-limit + decimate to 8 kHz: windowed-sinc FIR low-pass at the
+        // tap rate, then fractional linear interpolation at the 8 kHz sample
+        // instants. The filter state (firHist / rsTail / rsPos) carries
+        // across buffers so no converter can go stale mid-call.
         micLock.lock()
+        if firRate != inRate || firTaps.isEmpty {
+            firRate = inRate
+            firTaps = Self.lowpassTaps(rate: inRate)
+            firHist = [Float](repeating: 0, count: max(0, firTaps.count - 1))
+            rsTail.removeAll(keepingCapacity: true)
+            rsPos = 0
+        }
+        let h = firTaps
+        let tapCount = h.count
+        var filtered: [Float]
+        if tapCount == 1 {
+            filtered = mono
+        } else {
+            var combined = firHist
+            combined.append(contentsOf: mono)
+            let base = firHist.count          // == tapCount - 1
+            filtered = [Float](repeating: 0, count: mono.count)
+            h.withUnsafeBufferPointer { hp in
+                combined.withUnsafeBufferPointer { cp in
+                    for j in 0..<mono.count {
+                        let c = base + j
+                        var acc: Float = 0
+                        var idx = c
+                        for k in 0..<tapCount {
+                            acc += hp[k] * cp[idx]
+                            idx -= 1
+                        }
+                        filtered[j] = acc
+                    }
+                }
+            }
+            firHist = Array(combined.suffix(tapCount - 1))
+        }
         var samples = rsTail
-        samples.append(contentsOf: mono)
+        samples.append(contentsOf: filtered)
         let step = inRate / sampleRate
         var pos = rsPos
         let total = Double(samples.count)
         var out: [Int16] = []
         out.reserveCapacity(Int(total / step) + 8)
-        while pos + step <= total + 1e-9 {
-            var acc: Float = 0
-            var weight: Float = 0
-            var idx = Int(pos)
-            let frac = pos - Double(idx)
-            var remaining = step
-            if frac > 1e-9 {
-                let w = Float(min(1.0 - frac, remaining))
-                acc += samples[idx] * w
-                weight += w
-                idx += 1
-                remaining -= Double(w)
-            }
-            while remaining >= 1.0 - 1e-9 {
-                acc += samples[idx]
-                weight += 1
-                idx += 1
-                remaining -= 1
-            }
-            if remaining > 1e-9, idx < samples.count {
-                let w = Float(remaining)
-                acc += samples[idx] * w
-                weight += w
-            }
-            let v = weight > 0 ? acc / weight : 0
+        while pos + 1.0 <= total - 1e-9 {
+            let i = Int(pos)
+            let frac = pos - Double(i)
+            let a = samples[i]
+            let v: Float = frac < 1e-6 ? a : a + (samples[i + 1] - a) * Float(frac)
             out.append(Int16(clamping: Int((v * 32767.0).rounded())))
             pos += step
         }
-        // Keep only the input frames the next window still needs.
+        // Keep the samples the next interpolation window still needs.
         let drop = min(samples.count, Int(pos))
         if drop > 0 {
             samples.removeFirst(drop)
@@ -1102,6 +1139,32 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             }
         }
         micLock.unlock()
+    }
+
+    /// Windowed-sinc (Hamming) low-pass for the tap rate. At 48 kHz: flat
+    /// to ~3 kHz, -3.4 dB at 3.5 kHz, -50 dB at 4 kHz (alias rejection when
+    /// decimating to 8 kHz). Passthrough for rates at or below 9.6 kHz.
+    private static func lowpassTaps(rate: Double, cutoff: Double = 3500,
+                                    transition: Double = 1000) -> [Float] {
+        guard rate > 9600 else { return [1] }
+        let n = max(3, Int((3.3 * rate / transition).rounded()) | 1)
+        let mid = n / 2
+        let fc = cutoff / rate
+        var h = [Float](repeating: 0, count: n)
+        var sum = 0.0
+        for i in 0..<n {
+            let k = Double(i - mid)
+            let x = 2.0 * fc * k
+            let sinc = abs(x) < 1e-9 ? 1.0 : sin(Double.pi * x) / (Double.pi * x)
+            let w = 0.54 - 0.46 * cos(2.0 * Double.pi * Double(i) / Double(n - 1))
+            let v = sinc * w
+            h[i] = Float(v)
+            sum += v
+        }
+        if sum != 0 {
+            for i in 0..<n { h[i] /= Float(sum) }
+        }
+        return h
     }
 
     /// Tap buffer → mono Float32 samples ([-1, 1]). Handles both hardware
@@ -1312,7 +1375,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         var statLine: String?
         downLock.lock()
         carry.append(data)
-        if pendingDownFrames > 12000 {          // > 1.5 s backlog: drop stale audio
+        var queuedNow = 0
+        for b in dlReady { queuedNow += Int(b.frameLength) }
+        if pendingDownFrames + queuedNow > 12000 {   // > 1.5 s backlog: drop stale audio
             carry.removeAll(keepingCapacity: true)
             downLock.unlock()
             return
@@ -1323,6 +1388,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             dlFirstLogged = true
             first = true
         }
+        if dlFirstInAt == nil { dlFirstInAt = Date() }
         let now = Date()
         if now.timeIntervalSince(dlStatAt) >= 2.0 {
             let eng = engine?.isRunning == true ? 1 : 0
@@ -1336,7 +1402,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             case .record: cat = "rec"
             default: cat = s.category.rawValue
             }
-            statLine = "dl \(dlBytes)B/\(dlChunks)ch pending=\(pendingDownFrames)f peak=\(dlPeak) gain=\(String(format: "%.1f", dlGain)) eng=\(eng) play=\(ply) sr=\(Int(s.sampleRate)) route=\(route) cat=\(cat)"
+            statLine = "dl \(dlBytes)B/\(dlChunks)ch pending=\(pendingDownFrames)f q=\(queuedNow)f peak=\(dlPeak) gain=\(String(format: "%.1f", dlGain)) eng=\(eng) play=\(ply) sr=\(Int(s.sampleRate)) route=\(route) cat=\(cat)"
             dlStatAt = now
             dlPeak = 0
         }
@@ -1350,7 +1416,6 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         let chunk = carry.prefix(usable)
         carry.removeFirst(usable)
         let frames = usable / 2
-        pendingDownFrames += frames
         downLock.unlock()
 
         // Tap the raw downlink for call recording while the player path runs.
@@ -1359,19 +1424,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         if first { noteAsync("first downlink chunk \(data.count)B") }
         if let statLine { noteAsync(statLine) }
 
-        guard let player else {
-            downLock.lock()
-            pendingDownFrames = max(0, pendingDownFrames - frames)
-            downLock.unlock()
-            return
-        }
+        guard let player else { return }
         guard let buf = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(frames)),
-              let channels = buf.floatChannelData else {
-            downLock.lock()
-            pendingDownFrames = max(0, pendingDownFrames - frames)
-            downLock.unlock()
-            return
-        }
+              let channels = buf.floatChannelData else { return }
         buf.frameLength = AVAudioFrameCount(frames)
         let dst = channels[0]
         var chunkPeak: Int32 = 0
@@ -1411,11 +1466,39 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
                 dst[i] = tanhf(x)
             }
         }
-        player.scheduleBuffer(buf, at: nil, options: [], completionCallbackType: .dataConsumed) { [weak self] _ in
-            guard let self else { return }
-            self.downLock.lock()
-            self.pendingDownFrames = max(0, self.pendingDownFrames - frames)
-            self.downLock.unlock()
+
+        // Jitter buffer: queue the chunk, release once ~200 ms is buffered
+        // (or after 0.45 s of waiting so a slow stream still starts), and
+        // afterwards keep pending + queued near the target so playout never
+        // starves on chunk arrival jitter.
+        var toSchedule: [AVAudioPCMBuffer] = []
+        downLock.lock()
+        dlReady.append(buf)
+        if dlPrebuffering {
+            var queued = 0
+            for b in dlReady { queued += Int(b.frameLength) }
+            let waited = dlFirstInAt.map { Date().timeIntervalSince($0) } ?? 0
+            if queued >= dlJitterFrames || waited >= 0.45 {
+                dlPrebuffering = false
+                noteAsync("downlink prebuffer done: \(queued)f buffered after \(String(format: "%.0f", waited * 1000))ms")
+            }
+        }
+        if !dlPrebuffering {
+            while pendingDownFrames < dlJitterFrames, !dlReady.isEmpty {
+                let b = dlReady.removeFirst()
+                pendingDownFrames += Int(b.frameLength)
+                toSchedule.append(b)
+            }
+        }
+        downLock.unlock()
+        for b in toSchedule {
+            let n = Int(b.frameLength)
+            player.scheduleBuffer(b, at: nil, options: [], completionCallbackType: .dataConsumed) { [weak self] _ in
+                guard let self else { return }
+                self.downLock.lock()
+                self.pendingDownFrames = max(0, self.pendingDownFrames - n)
+                self.downLock.unlock()
+            }
         }
     }
 
