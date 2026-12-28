@@ -130,3 +130,10 @@
   - 算法已用 Python 按同逻辑验证：48k/44.1k/16k/8k 输入、4800/1024/… 分块、1 s 440 Hz 正弦均输出 8000 样本、峰值约 26085（理论 26213）、频率 439–440 Hz，分块无断点。
 - 版本：iOS `MARKETING_VERSION=0.9.5`（设备端仍 0.9.1 无改动）；提交 `671daa7`，Actions run 43 success（`xcode-27` 排队约 8 分钟）；产物 `SIMGate-0.9.5-build43.ipa`（1,455,572 B，md5 `751c4fa50b6cabc37b6307bce880b1b1`，`DTSDKName=iphoneos27.1`、`0.9.5/43`），Release `v0.9.5` 已上传。
 - 待验证：覆盖安装 build 43 后复测锁屏 CallKit 接听与后台来电应用内接听，看 `ul … micPeak` 为正常语音量级（数千~上万）、`convErr=0`、`tap #1` 格式行，对端能听到。
+
+## 14. v0.9.6（build 45，仅 iOS）：tap 格式日志去重
+
+- build 43 实测（call 161，锁屏 CallKit 接听，听筒）：上行已恢复——`tap #1: sr=48000 ch=1 frames=4800 float=1 int16=0 interleaved=0`、`ul ok=26 fail=0 micPeak=1103 tap=23/110400f convErr=0`，后续 `micPeak` 1103~32768 连续变化、`convErr=0`；下行同步正常（758 块 485 KB）。`micPeak=32768` 是语音峰值打满 16 位满幅（语音处理 AGC 推高），非异常。
+- 唯一问题：`tap #1` 行约每 2 秒重复一次——`takeMicStats()` 每 2 s 清零 `tapCallbacks`，`firstTap` 判断 `tapCallbacks == 1` 会反复成立，刷掉 200 条日志配额。改用独立标志 `tapFormatLogged`（`startEngine` 重置），每引擎只打一次。
+- 版本：iOS `MARKETING_VERSION=0.9.6`（设备端仍 0.9.1 无改动）；提交 `eb0e827`，Actions run 45 success；产物 `SIMGate-0.9.6-build45.ipa`（1,455,295 B，md5 `c567dee60a05ef0633811282ad82a546`，`DTSDKName=iphoneos27.1`、`0.9.6/45`），Release `v0.9.6` 已上传。
+- 备注：16:02:40.542 `recover engine: engine stopped while streaming (out=[Speaker] in=[])` 紧接 41.307 `downlink finished err=eof`、41.358 `stop`——是通话结束（对方挂断或设备侧结束）时 iOS 拆掉音频，`eof` 由设备关流触发，不是音频故障。
