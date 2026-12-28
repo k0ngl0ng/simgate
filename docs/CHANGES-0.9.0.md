@@ -118,3 +118,15 @@
   - 诊断：上行统计改为 `ul ok=.. fail=.. micPeak=.. tap=回调/帧数f convErr=.. muted=..`，`engine started` 行增加 `ckAct=`；`tap=0` 表示引擎输入 dead，`tap>0 且 micPeak=0` 表示路由麦克风（如耳机）本身静音。
 - 版本：iOS `MARKETING_VERSION=0.9.4`（设备端仍 0.9.1 无改动）；提交 `ed8781b`，Actions run 41 success（15:41，排队约 5 分钟后分配）；产物 `SIMGate-0.9.4-build41.ipa`（1,453,994 B，md5 `410476a9dda6d4c5ad55cee9838dc4bd`，`DTSDKName=iphoneos27.1`、`0.9.4/41`）。
 - 待验证：两台覆盖安装 build 41 复测「锁屏/后台来电 → CallKit 接听」（蓝牙 HFP 与听筒各一次）与「后台来电 → 打开 App → 应用内接听」；确认 `ul … micPeak>0`（或 `tap>0`）、对端能听到；若仍无声，复制全部音频日志（看 `tap=` 判断是引擎输入死还是麦克风静音）。
+
+## 13. v0.9.5（build 43，仅 iOS）：上行无声根因修复（AVAudioConverter 锁死 EOF）
+
+- 现象（2026-12-28 15:44，call 160，build 41，锁屏 CallKit 接听，听筒、非蓝牙）：下行完全正常（`dl ... peak` 非零、1060 块 678 KB 持续到对方挂断），上行 `ul ok` 持续增长但 `micPeak=0`，对端听不到本机。日志 `ul ok=13 fail=0 micPeak=65 tap=28/134400f convErr=27` 之后每条都是 `convErr == tap`、`micPeak=0`——tap 正常按 100 ms/4800 帧回调，但转换几乎全部失败。
+- 根因：`handleInput` 共用一个 `AVAudioConverter`（48 kHz Float32 → 8 kHz Int16），每个缓冲在输入块里返回一次 `.haveData` 后立即 `.endOfStream`；转换器一旦收到流结束，之后所有 `convert` 都返回 0 帧（首包约 1 次成功，micPeak=65 即那一次），于是上行 `takeUplinkChunk` 拿不到样本只能补零静音。v0.9.4 的 `convErr/tap` 计数把它暴露出来（此前只看到 `micPeak=0`，误判为引擎输入死/麦克风静音）。
+- 修复（`CallAudio.swift`）：
+  - 去掉 `AVAudioConverter`/`pcmFormat`/`inputConverter`，新增 `monoFloatSamples(from:)`（Float32/Int16、交错/非交错统一取第 0 声道转 Float）与状态化盒式降采样：`rsTail` + `rsPos` 跨缓冲保留输入尾部与子采样相位，每输出点对 `[pos, pos+step)` 面积平均（48k→8k 为 6 点均值，带抗混叠），输出 8 kHz S16；引擎重建/拆毁时清零状态。
+  - 保留录制混音、静音丢弃、2 s 队列上限逻辑；`convErr` 仅在格式无法读取时累加。
+  - 首包新增日志 `tap #1: sr=… ch=… frames=… float=… int16=… interleaved=…`。
+  - 算法已用 Python 按同逻辑验证：48k/44.1k/16k/8k 输入、4800/1024/… 分块、1 s 440 Hz 正弦均输出 8000 样本、峰值约 26085（理论 26213）、频率 439–440 Hz，分块无断点。
+- 版本：iOS `MARKETING_VERSION=0.9.5`（设备端仍 0.9.1 无改动）；提交 `671daa7`，Actions run 43 success（`xcode-27` 排队约 8 分钟）；产物 `SIMGate-0.9.5-build43.ipa`（1,455,572 B，md5 `751c4fa50b6cabc37b6307bce880b1b1`，`DTSDKName=iphoneos27.1`、`0.9.5/43`），Release `v0.9.5` 已上传。
+- 待验证：覆盖安装 build 43 后复测锁屏 CallKit 接听与后台来电应用内接听，看 `ul … micPeak` 为正常语音量级（数千~上万）、`convErr=0`、`tap #1` 格式行，对端能听到。
