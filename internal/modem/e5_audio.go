@@ -94,9 +94,14 @@ func nextAudioID() uint64 {
 // settle delay, switches on, taps reopened) and the fresh open after the new
 // profile is in effect delivers audio again.
 //
-// While the remote bridge is up the device's own earpiece/speaker is muted so
-// the room does not hear the far end twice; the original mixer values are
-// restored when the session closes.
+// While the remote bridge is up the device's own audio path is silenced so
+// the call is carried by the phone alone: the receiver/speaker output and the
+// device microphone are cut at the VBC (VBC DAC1 and VBC ADC2 digital gains
+// go to zero), and the original mixer values are restored when the session
+// closes. The mutes are asserted as soon as a phone requests the bridge audio
+// — before the voice scene is ready — and re-asserted whenever the vendor
+// observer rewrites status.json, because e5-voice-native applies its call
+// route (which turns them back on) at every call-state change.
 
 const (
 	e5Card          = "0"
@@ -112,8 +117,8 @@ const (
 	e5SwitchCapC    = "S_VOICE_CAP_C SWITCH"
 	e5SwitchPCMPlay = "S_VOICE_PCM_P SWITCH"
 	e5MuteADCGain   = "VBC ADC2 DG Set"
-	e5MuteSpeaker   = "Speaker Mute"
-	e5MuteEarpiece  = "Earpiece Mute"
+	e5MuteDAC1DG    = "VBC DAC1 DG Set"
+	e5MuteDAC1MDG   = "VBC DAC1 DSP MDG Set"
 )
 
 var (
@@ -124,17 +129,34 @@ var (
 	}
 	e5SavedControls = []string{
 		e5SwitchCapC, e5SwitchPCMPlay,
-		e5MuteADCGain, e5MuteSpeaker, e5MuteEarpiece,
+		e5MuteADCGain, e5MuteDAC1DG, e5MuteDAC1MDG,
 	}
 	// e5MuteControls silence the device itself while the bridge carries the
-	// call: its own earpiece/speaker (so the room does not hear the far end
-	// twice) and the device microphone gain ADC2 (so the far end does not
-	// hear the room through the phone's mic — the AP uplink stream is mixed
-	// with the local mic, so muting the phone alone does not silence it).
+	// call, at the VBC rather than at the codec's board mutes:
+	//
+	//   VBC DAC1 DG Set + VBC DAC1 DSP MDG Set 0,0  cut the whole downlink
+	//     signal before it reaches the codec (on this board the receiver is
+	//     wired through the AOL / aw87xxx path, receiver-wiring=aol, and the
+	//     board Speaker/Earpiece Mute switches do not gate it). The AP
+	//     capture tap hw:0,9 keeps delivering PCM while DAC1 DG is 0,0
+	//     (verified on the device), because capture is taken off the VBC
+	//     downlink ahead of the codec DAC.
+	//   VBC ADC2 DG Set 0,0  is the device microphone gain into the VBC
+	//     uplink mix; the AP uplink stream from the phone is summed with the
+	//     local mic, so muting the phone alone would not silence the room.
+	//
+	// The board Speaker Mute / Earpiece Mute switches are deliberately NOT
+	// used: toggling them while the voice scene is being (re)applied makes
+	// the DSP switch wedge, after which hw:0,9 dies with EIO ~0.2 s after
+	// every open for the rest of the call (seen on outgoing calls opened at
+	// ringing-out: board mute on -> capture died at answer, recycle loop
+	// never recovered). The three VBC gains do not disturb the scene switch
+	// (verified across dialing -> alerting -> active with the capture tap
+	// open throughout).
 	e5MuteControls = []struct{ name, value string }{
-		{e5MuteSpeaker, "on"},
-		{e5MuteEarpiece, "on"},
 		{e5MuteADCGain, "0,0"},
+		{e5MuteDAC1DG, "0,0"},
+		{e5MuteDAC1MDG, "0,0"},
 	}
 )
 
@@ -261,6 +283,44 @@ func amixerGet(name string) (string, error) {
 func amixerSet(name, value string) error {
 	_, err := amixerRun("cset", "name="+name, value)
 	return err
+}
+
+// amixerValues reads the whole control set in one amixer spawn (five separate
+// cget spawns every guard tick would cost noticeably more CPU) and returns the
+// current values of the named controls. The parsed format is the one amixer
+// prints for `contents`:
+//
+//	numid=234,iface=MIXER,name='Speaker Mute'
+//	  ; type=BOOLEAN,access=rw------,values=1
+//	  : values=off
+func amixerValues(names ...string) map[string]string {
+	out, err := amixerRun("contents")
+	if err != nil && out == "" {
+		return map[string]string{}
+	}
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		want[n] = true
+	}
+	got := make(map[string]string, len(names))
+	cur := ""
+	for _, line := range strings.Split(out, "\n") {
+		if i := strings.Index(line, "name='"); i >= 0 {
+			rest := line[i+6:]
+			if j := strings.IndexByte(rest, '\''); j >= 0 {
+				cur = rest[:j]
+			}
+			continue
+		}
+		if cur == "" || !want[cur] {
+			continue
+		}
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), ": values="); ok {
+			got[cur] = strings.TrimSpace(v)
+			cur = ""
+		}
+	}
+	return got
 }
 
 // tapProc is one arecord/aplay child bound to a voice PCM front-end.
@@ -425,6 +485,13 @@ func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 	// the caller gets "通话已结束" instead of waiting out the deadline.
 	t0 := time.Now()
 	id := nextAudioID()
+	a := &e5Audio{id: id, callID: callID, openedAt: time.Now(), saved: map[string]string{}, closed: make(chan struct{}), scratch: make([]byte, 4096)}
+	// Silence the device first, before waiting for the voice scene: the
+	// phone starts streaming at answer, while the scene only becomes
+	// tappable once the call is active. prepare() saves the original mixer
+	// values, asserts the local mutes and starts the guard; every error path
+	// below closes a, which restores the mixer.
+	a.prepare()
 	deadline := time.Now().Add(6 * time.Second)
 	cid, idOK := e5CallID(callID)
 
@@ -445,6 +512,7 @@ func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 	for {
 		if time.Now().After(deadline) {
 			audioDebugf("audio#%d call=%s audio path not ready after %dms (dir=%q)", id, callID, time.Since(t0).Milliseconds(), dir)
+			a.Close()
 			return nil, fmt.Errorf("%w: 通话尚未接通", ErrNoAudio)
 		}
 		if idOK {
@@ -462,6 +530,7 @@ func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 				_, gone, _ := e.queryCall(ctx, e5CallPrefix+cid)
 				if gone {
 					audioDebugf("audio#%d call=%s ended before audio path was ready (+%dms)", id, callID, time.Since(t0).Milliseconds())
+					a.Close()
 					return nil, fmt.Errorf("%w: 通话已结束", ErrNoAudio)
 				}
 			}
@@ -471,6 +540,7 @@ func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 		select {
 		case <-ctx.Done():
 			audioDebugf("audio#%d call=%s cancelled while waiting audio path (+%dms): %v", id, callID, time.Since(t0).Milliseconds(), ctx.Err())
+			a.Close()
 			return nil, ctx.Err()
 		case <-time.After(30 * time.Millisecond):
 		}
@@ -484,6 +554,7 @@ func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 	}
 	select {
 	case <-ctx.Done():
+		a.Close()
 		return nil, ctx.Err()
 	case <-time.After(settle):
 	}
@@ -491,6 +562,7 @@ func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 		vc, found, ready := look()
 		if !found || !ready {
 			audioDebugf("audio#%d call=%s not ready after settle (found=%v dir=%q state=%q)", id, callID, found, dir, vc.State)
+			a.Close()
 			return nil, fmt.Errorf("%w: 通话尚未稳定", ErrNoAudio)
 		}
 		if vc.Direction == "incoming" {
@@ -498,12 +570,12 @@ func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 			// scene a touch longer than an outgoing call that was already up.
 			select {
 			case <-ctx.Done():
+				a.Close()
 				return nil, ctx.Err()
 			case <-time.After(60 * time.Millisecond):
 			}
 		}
 	}
-	a := &e5Audio{id: id, callID: callID, openedAt: time.Now(), saved: map[string]string{}, closed: make(chan struct{}), scratch: make([]byte, 4096)}
 	if err := a.start(); err != nil {
 		a.logf("start failed (+%dms): %v", time.Since(t0).Milliseconds(), err)
 		a.Close()
@@ -513,13 +585,16 @@ func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 	return a, nil
 }
 
-// start saves the original mixer values, enables the two voice PCM switches,
-// mutes the local transducers and launches both taps.
-func (a *e5Audio) start() error {
+// prepare saves the original mixer values, asserts the local mutes and starts
+// the guard. It runs at the very start of OpenAudio, before the voice scene
+// is ready: the phone asks for the bridge audio when it answers or dials, so
+// this is the earliest moment the device can be silenced. If the call never
+// becomes tappable, Close restores the mixer.
+func (a *e5Audio) prepare() {
 	a.voiceMu.Lock()
 	defer a.voiceMu.Unlock()
-	// Read the five mixer controls concurrently: each amixer call is a fresh
-	// process and five serial spawns would delay the first PCM frame.
+	// Read the saved mixer controls concurrently: each amixer call is a
+	// fresh process and seven serial spawns would delay the first PCM frame.
 	var wg sync.WaitGroup
 	var savedMu sync.Mutex
 	for _, name := range e5SavedControls {
@@ -534,6 +609,32 @@ func (a *e5Audio) start() error {
 		}(name)
 	}
 	wg.Wait()
+	a.setMutesLocked()
+	a.logf("mutes asserted saved=%v", a.saved)
+	go a.guardMutes()
+}
+
+// setMutesLocked asserts every local-mute control in parallel. The caller
+// holds voiceMu (or is the only goroutine touching the mixer).
+func (a *e5Audio) setMutesLocked() {
+	var wg sync.WaitGroup
+	for _, m := range e5MuteControls {
+		wg.Add(1)
+		go func(name, value string) {
+			defer wg.Done()
+			if err := amixerSet(name, value); err != nil && !a.isClosed() {
+				a.logf("mute: set %s=%s failed: %v", name, value, err)
+			}
+		}(m.name, m.value)
+	}
+	wg.Wait()
+}
+
+// start enables the two voice PCM switches and launches both taps. The mixer
+// values were saved and the local mutes asserted in prepare.
+func (a *e5Audio) start() error {
+	a.voiceMu.Lock()
+	defer a.voiceMu.Unlock()
 	// Enabling uplink injection changes the modem's uplink source; enabling
 	// capture exposes the downlink. Both are restored on Close.
 	if err := amixerSet(e5SwitchCapC, "on"); err != nil {
@@ -544,56 +645,90 @@ func (a *e5Audio) start() error {
 		a.restoreLocked()
 		return fmt.Errorf("%w: %v", ErrNoAudio, err)
 	}
-	// Mute the device's own output: the far end is heard on the phone. The
-	// three controls are independent, so set them in parallel.
-	for _, m := range e5MuteControls {
-		wg.Add(1)
-		go func(name, value string) {
-			defer wg.Done()
-			_ = amixerSet(name, value)
-		}(m.name, m.value)
-	}
-	wg.Wait()
+	// The vendor scene may have been applied between prepare and now (the
+	// call going active is what makes the switches usable); re-assert the
+	// mutes so the first frame is already silent on the device.
+	a.setMutesLocked()
 	if err := a.spawnLocked(); err != nil {
 		return err
 	}
-	a.logf("mixer saved=%v switches=on taps spawned", a.saved)
-	// The vendor voice daemon re-applies its call route on every call state
-	// change (e.g. when the far end answers), which turns the local mutes
-	// back off; keep them asserted for as long as this session is open.
-	go a.guardMutes()
+	a.logf("switches=on taps spawned")
 	return nil
 }
 
-// guardMutes re-asserts the three local-mute controls while the bridge
-// session is open. The vendor voice scene rewrites VBC ADC2 DG Set (device
-// mic), Speaker Mute and Earpiece Mute whenever the call state changes, so
-// without this the phone's own speaker/mic would quietly rejoin the call:
-// the room would hear the far end and the far end would hear the room even
-// while the phone's mute/speaker controls say otherwise.
+// e5VoiceStamp identifies the current vendor observer snapshot. The vendor
+// rewrites status.json whenever it (re)applies a call route — including the
+// call-state change to active, which turns the local mutes back on — so a
+// change here is the signal to re-assert them at once.
+func e5VoiceStamp() string {
+	st, err := os.Stat(e5VoiceStatusP)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%d/%d", st.ModTime().UnixNano(), st.Size())
+}
+
+// guardMutes keeps the local mutes asserted while the bridge session is open.
+// The vendor voice daemon re-applies its call route on every call state change
+// (answer, hold, far-end answer, ...), which sets VBC ADC2 DG Set back to
+// 24,24 and VBC DAC1 DG Set back to 25,25; without this the device's own
+// receiver and microphone would quietly rejoin the call.
+// status.json is rewritten by the vendor on every scene change and twice a
+// second as a heartbeat, so it is polled every 30 ms: a change triggers an
+// immediate read-back check and a short burst of follow-up checks, which keeps
+// the window in which the vendor's scene is live to a few tens of
+// milliseconds. A plain heartbeat with nothing to fix stays silent in the log.
 func (a *e5Audio) guardMutes() {
-	t := time.NewTicker(250 * time.Millisecond)
-	defer t.Stop()
+	poll := time.NewTicker(30 * time.Millisecond)
+	defer poll.Stop()
+	last := e5VoiceStamp()
+	lastVerify := time.Now()
+	burst := 0
 	for {
 		select {
 		case <-a.closed:
 			return
-		case <-t.C:
+		case <-poll.C:
+		}
+		stamp := e5VoiceStamp()
+		sceneChanged := stamp != last
+		if sceneChanged {
+			last = stamp
+			burst = 1
+		}
+		now := time.Now()
+		verify := false
+		if burst > 0 {
+			verify = true
+			burst--
+		} else if now.Sub(lastVerify) >= 250*time.Millisecond {
+			verify = true
+		}
+		if !sceneChanged && !verify {
+			continue
+		}
+		if verify {
+			lastVerify = now
 		}
 		a.voiceMu.Lock()
 		if a.isClosed() || a.saved == nil {
 			a.voiceMu.Unlock()
 			return
 		}
+		names := make([]string, len(e5MuteControls))
+		for i, m := range e5MuteControls {
+			names[i] = m.name
+		}
+		got := amixerValues(names...)
 		var wg sync.WaitGroup
 		for _, m := range e5MuteControls {
+			cur, ok := got[m.name]
+			if ok && cur == m.value {
+				continue
+			}
 			wg.Add(1)
-			go func(name, value string) {
+			go func(name, value, cur string) {
 				defer wg.Done()
-				cur, err := amixerGet(name)
-				if err == nil && cur == value {
-					return
-				}
 				if serr := amixerSet(name, value); serr != nil {
 					if !a.isClosed() {
 						a.logf("guard: set %s=%s failed: %v", name, value, serr)
@@ -603,7 +738,7 @@ func (a *e5Audio) guardMutes() {
 				if !a.isClosed() {
 					a.logf("guard: re-applied %s=%s (was %q)", name, value, cur)
 				}
-			}(m.name, m.value)
+			}(m.name, m.value, cur)
 		}
 		wg.Wait()
 		a.voiceMu.Unlock()
@@ -634,10 +769,10 @@ func (a *e5Audio) spawnLocked() error {
 }
 
 func (a *e5Audio) restoreLocked() {
-	// Order: restore local output gains/mutes, then close the PCM switches.
-	for _, name := range []string{e5MuteADCGain, e5MuteSpeaker, e5MuteEarpiece} {
-		if v, ok := a.saved[name]; ok {
-			_ = amixerSet(name, v)
+	// Order: restore local gains/mutes first, then close the PCM switches.
+	for _, m := range e5MuteControls {
+		if v, ok := a.saved[m.name]; ok && v != "" {
+			_ = amixerSet(m.name, v)
 		}
 	}
 	for _, name := range []string{e5SwitchPCMPlay, e5SwitchCapC} {
@@ -715,9 +850,7 @@ func (a *e5Audio) recycle(gen uint64, reason string) {
 	}
 	_ = amixerSet(e5SwitchCapC, "on")
 	_ = amixerSet(e5SwitchPCMPlay, "on")
-	_ = amixerSet(e5MuteSpeaker, "on")
-	_ = amixerSet(e5MuteEarpiece, "on")
-	_ = amixerSet(e5MuteADCGain, "0,0")
+	a.setMutesLocked()
 	if err := a.spawnLocked(); err != nil {
 		a.logf("recycle respawn failed: %v", err)
 		return
