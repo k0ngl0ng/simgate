@@ -57,3 +57,11 @@
 - [x] 旧机 `/api/v1/diag`（call 142，iPhone17e）：`enc=true`、`out_frames=756 / out_bytes=507276`、`in_frames=240 / in_bytes=307200`、`dropped=0`；日志 `audio/out … enc=v2`、`audio/in … first POST enc="v2"`
 - [ ] Web 控制台通话（audio_v2.js）未单独实测（KAT 与 `node _dev/audio_v2_test.mjs` 互通已通过）
 - [ ] 回滚：`sh /tmp/install-e5.sh --rollback`（或 `/root/simgated.prev-b21d9c95…`）
+
+## 8. build 34（iOS 仅）
+
+- 提交 `a5a3d1b`；设备端二进制不变（仍为 0.9.0 `13826d04…`）。
+- 短信会话列表：改为 `List` + 左滑「删除」→ 确认后删除整个会话（对端所有短信，逐条调用 `DELETE /api/v1/sms/{id}`，部分失败保留剩余并刷新提示）。
+- 会话内：气泡行改为 `List` 行，左滑（可满滑）直接删除单条；原长按菜单删除（带确认）保留。
+- 最近通话：每行左滑（可满滑）删除本地历史记录（`AppModel.deleteHistory`，同步清理未接角标）。
+- 未修：主动拨号后偶发不进入通话界面（`fullScreenCover` 状态失步，重启 App 恢复），用户要求暂缓；设备日志证实通话与音频流在设备侧正常，仅界面未呈现。
