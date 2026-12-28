@@ -59,8 +59,6 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private(set) var lastHTTPStatus = 0
     private static let logLimit = 200
 
-    private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 8000,
-                                          channels: 1, interleaved: true)!
     private let playFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 8000,
                                            channels: 1, interleaved: false)!
     private let sampleRate = 8000.0
@@ -68,7 +66,12 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
 
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
-    private var inputConverter: AVAudioConverter?
+    /// Stateful 8 kHz downsampler fed by the input tap (guarded by micLock).
+    /// Replaced an AVAudioConverter that latched end-of-stream after the first
+    /// buffer: every later convert returned 0 frames, so `convErr == tap`
+    /// and the uplink carried only silence while downlink played fine.
+    private var rsTail: [Float] = []
+    private var rsPos: Double = 0
     private var downSession: URLSession?
     private var downTask: URLSessionDataTask?
     private var downDelegate: DownlinkDelegate?
@@ -586,8 +589,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         engine?.stop()
         engine = nil
         player = nil
-        inputConverter = nil
         micLock.lock()
+        rsTail.removeAll(keepingCapacity: false)
+        rsPos = 0
         micSamples.removeAll(keepingCapacity: false)
         lastTapAt = nil
         engineStartedAt = nil
@@ -948,11 +952,6 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             throw NSError(domain: "SIMGate", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "没有可用的麦克风输入"])
         }
-        guard let conv = AVAudioConverter(from: hw, to: pcmFormat) else {
-            throw NSError(domain: "SIMGate", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "无法创建音频转换器"])
-        }
-        inputConverter = conv
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 1024, format: hw) { [weak self] buffer, _ in
             self?.handleInput(buffer)
@@ -983,6 +982,8 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         }
         micLock.lock()
         micSamples.removeAll(keepingCapacity: true)
+        rsTail.removeAll(keepingCapacity: true)
+        rsPos = 0
         micPeak = 0
         tapCallbacks = 0
         tapFrames = 0
@@ -996,49 +997,90 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func handleInput(_ buffer: AVAudioPCMBuffer) {
-        guard let conv = inputConverter else { return }
-        let inRate = buffer.format.sampleRate
-        guard inRate > 0 else { return }
+        let inRate = Double(buffer.format.sampleRate)
         let inFrames = Int(buffer.frameLength)
+        guard inRate > 0 else { return }
         micLock.lock()
         tapCallbacks += 1
         tapFrames += inFrames
         lastTapAt = Date()
+        let firstTap = tapCallbacks == 1
         micLock.unlock()
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 8000.0 / inRate) + 64
-        guard capacity > 0, let out = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: capacity) else { return }
-
-        var supplied = false
-        var convErr: NSError?
-        _ = conv.convert(to: out, error: &convErr) { _, status in
-            if supplied {
-                status.pointee = .endOfStream
-                return nil
-            }
-            supplied = true
-            status.pointee = .haveData
-            return buffer
+        if firstTap {
+            let f = buffer.format
+            noteAsync("tap #1: sr=\(Int(f.sampleRate)) ch=\(f.channelCount) frames=\(inFrames) float=\(buffer.floatChannelData != nil ? 1 : 0) int16=\(buffer.int16ChannelData != nil ? 1 : 0) interleaved=\(f.isInterleaved ? 1 : 0)")
         }
-        guard out.frameLength > 0, let channels = out.int16ChannelData else {
-            if convErr != nil || inFrames > 0 {
+        guard inFrames > 0, let mono = Self.monoFloatSamples(from: buffer) else {
+            if inFrames > 0 {
                 micLock.lock()
                 convertErrors += 1
                 micLock.unlock()
             }
             return
         }
-        let ptr = channels[0]
-        let count = Int(out.frameLength)
+
+        // Resample the tap buffer to 8 kHz with a boxcar (area average)
+        // window. For 48 kHz hardware this averages 6 input samples per
+        // output sample, which also keeps aliasing out of the 8 kHz band.
+        // The loop carries its sub-sample position across buffers, so no
+        // converter state can go stale mid-call.
+        micLock.lock()
+        var samples = rsTail
+        samples.append(contentsOf: mono)
+        let step = inRate / sampleRate
+        var pos = rsPos
+        let total = Double(samples.count)
+        var out: [Int16] = []
+        out.reserveCapacity(Int(total / step) + 8)
+        while pos + step <= total + 1e-9 {
+            var acc: Float = 0
+            var weight: Float = 0
+            var idx = Int(pos)
+            let frac = pos - Double(idx)
+            var remaining = step
+            if frac > 1e-9 {
+                let w = Float(min(1.0 - frac, remaining))
+                acc += samples[idx] * w
+                weight += w
+                idx += 1
+                remaining -= Double(w)
+            }
+            while remaining >= 1.0 - 1e-9 {
+                acc += samples[idx]
+                weight += 1
+                idx += 1
+                remaining -= 1
+            }
+            if remaining > 1e-9, idx < samples.count {
+                let w = Float(remaining)
+                acc += samples[idx] * w
+                weight += w
+            }
+            let v = weight > 0 ? acc / weight : 0
+            out.append(Int16(clamping: Int((v * 32767.0).rounded())))
+            pos += step
+        }
+        // Keep only the input frames the next window still needs.
+        let drop = min(samples.count, Int(pos))
+        if drop > 0 {
+            samples.removeFirst(drop)
+            pos -= Double(drop)
+        }
+        rsTail = samples
+        rsPos = pos
+        micLock.unlock()
+
+        guard !out.isEmpty else { return }
         var peak: Int32 = 0
-        for i in 0..<count {
-            let v = abs(Int32(ptr[i]))
-            if v > peak { peak = v }
+        for v in out {
+            let a = abs(Int32(v))
+            if a > peak { peak = a }
         }
         // Feed the local side of an active call recording. Captured even while
         // muted: the recording is local and should still hold what was said.
         recLock.lock()
         if recHandle != nil {
-            recMic.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
+            recMic.append(contentsOf: out)
             if recMic.count > 24000 {          // cap at 3 s
                 recMic.removeFirst(recMic.count - 24000)
             }
@@ -1050,13 +1092,43 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             // digital silence for as long as nothing is queued.
             micSamples.removeAll(keepingCapacity: true)
         } else {
-            micSamples.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
+            micSamples.append(contentsOf: out)
             if peak > micPeak { micPeak = peak }
             if micSamples.count > 16000 {   // cap at 2 s
                 micSamples.removeFirst(micSamples.count - 16000)
             }
         }
         micLock.unlock()
+    }
+
+    /// Tap buffer → mono Float32 samples ([-1, 1]). Handles both hardware
+    /// Float32 and Int16 buffers, interleaved or not.
+    private static func monoFloatSamples(from buffer: AVAudioPCMBuffer) -> [Float]? {
+        let n = Int(buffer.frameLength)
+        let ch = Int(buffer.format.channelCount)
+        guard n > 0, ch > 0 else { return nil }
+        let interleaved = buffer.format.isInterleaved
+        if let f = buffer.floatChannelData {
+            let p = f[0]
+            if interleaved {
+                var out = [Float](repeating: 0, count: n)
+                for i in 0..<n { out[i] = p[i * ch] }
+                return out
+            }
+            return Array(UnsafeBufferPointer(start: p, count: n))
+        }
+        if let s = buffer.int16ChannelData {
+            let p = s[0]
+            if interleaved {
+                var out = [Float](repeating: 0, count: n)
+                for i in 0..<n { out[i] = Float(p[i * ch]) / 32768.0 }
+                return out
+            }
+            var out = [Float](repeating: 0, count: n)
+            for i in 0..<n { out[i] = Float(p[i]) / 32768.0 }
+            return out
+        }
+        return nil
     }
 
     private func takeMicStats() -> (peak: Int32, tap: Int, frames: Int, convErr: Int) {
