@@ -122,6 +122,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private var tapCallbacks = 0
     private var tapFrames = 0
     private var convertErrors = 0
+    private var tapFormatLogged = false
     private var micRepairAttempts = 0
     /// CallKit activation count when the current engine was started; an
     /// engine older than CallKit's latest didActivate gets rebuilt.
@@ -988,6 +989,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         tapCallbacks = 0
         tapFrames = 0
         convertErrors = 0
+        tapFormatLogged = false
         lastTapAt = nil
         engineStartedAt = Date()
         micLock.unlock()
@@ -1004,7 +1006,8 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         tapCallbacks += 1
         tapFrames += inFrames
         lastTapAt = Date()
-        let firstTap = tapCallbacks == 1
+        let firstTap = !tapFormatLogged
+        if firstTap { tapFormatLogged = true }
         micLock.unlock()
         if firstTap {
             let f = buffer.format
