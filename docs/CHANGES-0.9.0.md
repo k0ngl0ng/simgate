@@ -148,3 +148,15 @@
   - `CallAudio` 上行：`lowpassTaps(rate:)` 设计 Hamming 窗 sinc FIR（159 抽头 @48 kHz，通带至 ~3 kHz 平坦、3.5 kHz -3.4 dB、4 kHz -50 dB，≤9.6 kHz 输入直通）+ 分数线性插值到 8 kHz；状态 `firHist/firTaps/firRate/rsTail/rsPos` 跨缓冲保留并随引擎重建清零。Python 仿真：48k/44.1k/16k 输入 1 s 正弦均输出 8000 点左右，440 Hz 无断点，5 kHz 输入经滤波器衰减至 ~-50 dB。
 - 版本：iOS `MARKETING_VERSION=0.9.7`（设备端仍 0.9.1 无改动）；提交 `efaa890`，Actions run 47 首次排队约 10 分钟无机器，取消后 rerun（attempt 2）成功；产物 `SIMGate-0.9.7-build47.ipa`（1,460,143 B，md5 `133753b67b0b9adf749db84955234f7e`，`DTSDKName=iphoneos27.1`、`0.9.7/47`），Release `v0.9.7` 已上传。
 - 待验证：安装 build 47 后复测：① 应用内接听不再闪回来电画面、日志只出现一次 `start`（无中途 `stop`）；② 通话中听筒/对端是否仍有“咔哒”声；录制一段包含安静期的录音，观察 10–15 s 类脉冲是否消失；③ 若仍有杂音，请说明是“自己听筒听到”还是“对方听到”，以及大致像什么声音。
+
+## 16. v0.9.8（build 49，仅 iOS）：下行积压平滑回落 + 音频日志导出
+
+- 验证（build 47，2026-12-28 16:37）：call 164 锁屏 CallKit 接听，抖动缓冲生效（`downlink prebuffer done: 1600f buffered after 148ms`，`pending=960f`），但 16:37:21.9→23.9 设备突发补发 76 个分片（2 s 内 76 块），`q=7360f` 之后 20 秒一直不降（积压 ~0.92 s 永久滞留，通话滞后约 1 s）——旧释放逻辑只在 `pending<1600` 时补发，播放是实时的，`q` 永远不会自行排空。call 165（前台应用内接听，录音）无积压：`pending=960 q=320` 稳定。
+- 录音分析（`通话录音-20261228-163756.wav`，16 s）：安静段本底 rms≈10（-70 dB），已无 build 43 那种对齐 40 ms 网格的周期性脉冲；剩余 6 个突发在 6.93/7.59/9.92/11.22/12.40/13.59 s，均为 12–20 ms、主频 2.7–2.8 kHz、峰值 10k–17k 的短脉冲，与上行 `micPeak` 尖峰（22715/15061/22032）逐一对齐，且同刻下行 `dl peak` 为 0–214 → 来源是敲击/碰触手机麦克风的物理声，不是播放链路故障；语音段为远端下行（`dl peak` 5769/4145），ASR 正常识别。
+- 修复（`CallAudio.swift`）：
+  - 下行队列由 `[AVAudioPCMBuffer]` 改为 `dlQueue: [Float]`（Float 样本 FIFO），释放时按 ≤320 帧切片生成 buffer；
+  - 积压控制：`pending+q > 2400f`（300 ms）时每次分片至多从队首丢 80 帧（10 ms），平滑收敛回 ~200–240 ms；`>12000f` 仍整队丢弃；新增 `dlDropped` 并在 `dl` 日志输出 `drop=`；
+  - `teardownEngineOnly()` 清空 `dlQueue`/`pendingDownFrames`/`dlFirstInAt` 并重置 `dlPrebuffering`，恢复后按新缓冲同步。
+  - 新增 `logText()` / `writeShareLog()` / `saveLogToDocuments()`；`SettingsView` 通话音频页新增「导出日志」（ShareLink 临时 `.txt`，含版本/构建/机型/iOS 头）与「保存日志到「文件」App」（`Documents/Logs/simgate-audio-<ts>.txt`），复制按钮改用同一文本。
+- 版本：iOS `MARKETING_VERSION=0.9.8`（设备端仍 0.9.1 无改动）；提交 `fb47e17`，Actions run 49（attempt 1~2 在 `xcode-27` 排队过长取消后 rerun，attempt 3 成功）；产物 `SIMGate-0.9.8-build49.ipa`（1,466,498 B，md5 `b6c914d9bffb8e291565b8886f17ba84`，`DTSDKName=iphoneos27.1`、`0.9.8/49`），Release `v0.9.8` 已上传。
+- 备注：「敲击音变成杂音」结论为手机被敲击时麦克风拾取的近满幅 2.7–3.5 kHz 短脉冲，属于物理声学事件，在窄带 8 kHz 链路中听感就是短促的“嚓/哒”。若要压低，可后续给上行加软限幅（阈值 ~0.3 FS），但不会改变音色。
