@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import CryptoKit
 
 struct APIError: LocalizedError {
     var message: String
@@ -42,6 +43,9 @@ final class PinnedSessionDelegate: NSObject, URLSessionDelegate {
 final class APIClient: @unchecked Sendable {
     let base: String
     var token: String?
+    /// Cached from /api/v1/info (or the pair response); needed for audio v2
+    /// key derivation. nil on older devices that omit device_id.
+    var deviceID: String?
     let caDER: Data?
     private let trustDelegate = PinnedSessionDelegate()
     let session: URLSession
@@ -128,14 +132,33 @@ final class APIClient: @unchecked Sendable {
 
     func info() async throws -> DeviceInfo {
         let req = try makeRequest("api/v1/info")
-        return try await send(req, DeviceInfo.self)
+        let info = try await send(req, DeviceInfo.self)
+        if let id = info.deviceID, !id.isEmpty { deviceID = id }
+        return info
     }
 
     func pair(code: String, name: String) async throws -> PairResponse {
         struct Body: Encodable { let code: String; let name: String }
         let body = try JSONEncoder().encode(Body(code: code, name: name))
         let req = try makeRequest("api/v1/pair", method: "POST", body: body)
-        return try await send(req, PairResponse.self)
+        let resp = try await send(req, PairResponse.self)
+        if let id = resp.deviceID, !id.isEmpty { deviceID = id }
+        return resp
+    }
+
+    // MARK: - Audio v2 key (mirrors internal/audioframe.DeriveKey)
+
+    /// Per-direction AES-256-GCM key for encrypted voice (audio v2):
+    /// HKDF-SHA256(ikm = hex(sha256(token)), salt = "simgate-audio/v2/"+deviceID, info = direction).
+    /// direction is "out" (downlink) or "in" (uplink). Returns nil when the
+    /// token or deviceID is unknown; callers then fall back to plaintext.
+    func audioKey(direction: String) -> SymmetricKey? {
+        guard let token, !token.isEmpty, let deviceID, !deviceID.isEmpty else { return nil }
+        let tokenHash = SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
+        let ikm = Data(tokenHash.utf8)
+        let salt = Data(("simgate-audio/v2/" + deviceID).utf8)
+        let info = Data(direction.utf8)
+        return SymmetricKey(data: AudioFrame.hkdfSHA256(ikm: ikm, salt: salt, info: info, length: 32))
     }
 
     func status() async throws -> StatusResponse {
@@ -217,12 +240,16 @@ final class APIClient: @unchecked Sendable {
         try await sendVoid(req)
     }
 
-    func audioOutRequest(callID: String) throws -> URLRequest {
-        try makeRequest("api/v1/audio/out", query: ["call": callID])
+    func audioOutRequest(callID: String, enc: Bool = false) throws -> URLRequest {
+        var q = ["call": callID]
+        if enc { q["enc"] = AudioFrame.version }
+        return try makeRequest("api/v1/audio/out", query: q)
     }
 
-    func audioInRequest(callID: String) throws -> URLRequest {
-        try makeRequest("api/v1/audio/in", method: "POST", query: ["call": callID])
+    func audioInRequest(callID: String, enc: Bool = false) throws -> URLRequest {
+        var q = ["call": callID]
+        if enc { q["enc"] = AudioFrame.version }
+        return try makeRequest("api/v1/audio/in", method: "POST", query: q)
     }
 
     // MARK: - SSE

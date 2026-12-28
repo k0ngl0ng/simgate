@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -17,7 +18,11 @@ type Client struct {
 	ID       string
 	Secret   string
 	LocalAPI string // e.g. 127.0.0.1:8080
-	OnState  func(state, errMsg string)
+	// Pin is the hex SHA-256 fingerprint of the relay's control certificate.
+	// When set, the tunnel is wrapped in TLS pinned to that certificate (P0-1);
+	// when empty the connection is plaintext (legacy relay).
+	Pin     string
+	OnState func(state, errMsg string)
 }
 
 // Run reconnects forever until ctx is cancelled.
@@ -60,9 +65,26 @@ func (c *Client) Run(ctx context.Context) {
 
 func (c *Client) once(ctx context.Context) error {
 	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", c.Addr)
+	raw, err := d.DialContext(ctx, "tcp", c.Addr)
 	if err != nil {
 		return fmt.Errorf("dial relay: %w", err)
+	}
+	conn := net.Conn(raw)
+	if c.Pin != "" {
+		tlsCfg, cerr := PinTLSConfig(c.Pin)
+		if cerr != nil {
+			raw.Close()
+			return cerr
+		}
+		tlsConn := tls.Client(raw, tlsCfg)
+		hctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err = tlsConn.HandshakeContext(hctx)
+		cancel()
+		if err != nil {
+			raw.Close()
+			return fmt.Errorf("relay tls handshake: %w", err)
+		}
+		conn = tlsConn
 	}
 	if _, err := fmt.Fprintf(conn, "%s %s %s\n", ProtocolVersion, c.ID, c.Secret); err != nil {
 		conn.Close()

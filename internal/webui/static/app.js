@@ -529,6 +529,8 @@ const A = {
   micSrc: null, micNode: null, micZero: null, micQ: [],
   abortOut: null, uplinkTimer: null, uplinkBusy: false, upT0: 0, upSent: 0,
   ringTimer: null,
+  // audio v2 (see audio_v2.js): per-direction keys derived from the bearer token
+  keyIn: null, keyOut: null, txSeq: 0, txPrefix: null, encOn: false,
 };
 
 function audioSupported() {
@@ -756,11 +758,18 @@ function uplinkTick() {
   if (!A.muted) out.set(take);
   A.uplinkBusy = true;
   const cid = A.callId, gen = A.gen;
-  fetch('api/v1/audio/in?call=' + encodeURIComponent(cid), {
+  let url = 'api/v1/audio/in?call=' + encodeURIComponent(cid);
+  let body = out.buffer;
+  if (A.encOn && A.keyIn && window.SIMGateAudioV2) {
+    url += '&enc=' + SIMGateAudioV2.VERSION;
+    const seq = ++A.txSeq;
+    body = SIMGateAudioV2.seal(A.keyIn, seq, Date.now() >>> 0, A.txPrefix, new Uint8Array(out.buffer));
+  }
+  Promise.resolve(body).then((b) => fetch(url, {
     method: 'POST',
     headers: { 'Authorization': 'Bearer ' + S.token, 'Content-Type': 'application/octet-stream' },
-    body: out.buffer,
-  }).catch(() => {}).finally(() => { if (gen === A.gen) A.uplinkBusy = false; });
+    body: b,
+  })).catch(() => {}).finally(() => { if (gen === A.gen) A.uplinkBusy = false; });
 }
 
 async function downlinkLoop(gen, callId) {
@@ -769,20 +778,47 @@ async function downlinkLoop(gen, callId) {
     if (!c || c.id !== callId || c.state !== 'active') return;
     const ac = new AbortController(); A.abortOut = ac;
     try {
-      const res = await fetch('api/v1/audio/out?call=' + encodeURIComponent(callId), {
+      const v2 = !!(A.encOn && A.keyOut && window.SIMGateAudioV2);
+      const outUrl = 'api/v1/audio/out?call=' + encodeURIComponent(callId) + (v2 ? '&enc=' + SIMGateAudioV2.VERSION : '');
+      const res = await fetch(outUrl, {
         headers: { 'Authorization': 'Bearer ' + S.token }, signal: ac.signal,
       });
       if (!res.ok || !res.body) throw new Error('音频流不可用 (HTTP ' + res.status + ')');
       const reader = res.body.getReader();
       let rem = null;
+      let fbuf = new Uint8Array(0);
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
         if (!value || !value.length) continue;
-        let bytes = value;
-        if (rem) { const u = new Uint8Array(rem.length + bytes.length); u.set(rem); u.set(bytes, rem.length); bytes = u; rem = null; }
-        if (bytes.length % 2) { rem = bytes.slice(bytes.length - 1); bytes = bytes.slice(0, bytes.length - 1); }
-        if (bytes.length) pushDownlink(new Int16Array(bytes.buffer, bytes.byteOffset, bytes.length / 2));
+        if (v2) {
+          // Encrypted, authenticated frames (audio v2).
+          if (fbuf.length) {
+            const u = new Uint8Array(fbuf.length + value.length);
+            u.set(fbuf); u.set(value, fbuf.length); fbuf = u;
+          } else {
+            fbuf = value;
+          }
+          for (;;) {
+            if (fbuf.length < SIMGateAudioV2.HEADER_LEN) break;
+            const hlen = (fbuf[9] << 8) | fbuf[10];
+            if (fbuf[0] !== SIMGateAudioV2.TYPE_PCM || hlen < 2 || hlen > SIMGateAudioV2.MAX_PAYLOAD || (hlen & 1)) {
+              throw new Error('音频帧头无效');
+            }
+            const total = SIMGateAudioV2.HEADER_LEN + hlen + SIMGateAudioV2.TAG_LEN;
+            if (fbuf.length < total) break;
+            const frame = fbuf.subarray(0, total);
+            fbuf = fbuf.subarray(total);
+            const fr = await SIMGateAudioV2.openFrame(A.keyOut, frame);
+            pushDownlink(new Int16Array(fr.payload.buffer, fr.payload.byteOffset, fr.payload.length / 2));
+          }
+          if (fbuf.length && fbuf.byteOffset > 65536) fbuf = fbuf.slice();
+        } else {
+          let bytes = value;
+          if (rem) { const u = new Uint8Array(rem.length + bytes.length); u.set(rem); u.set(bytes, rem.length); bytes = u; rem = null; }
+          if (bytes.length % 2) { rem = bytes.slice(bytes.length - 1); bytes = bytes.slice(0, bytes.length - 1); }
+          if (bytes.length) pushDownlink(new Int16Array(bytes.buffer, bytes.byteOffset, bytes.length / 2));
+        }
       }
     } catch (e) {
       if (e && e.name === 'AbortError') return;
@@ -801,6 +837,16 @@ async function startAudio(c) {
   A.armed = true;
   const gen = ++A.gen;
   A.callId = c.id;
+  // Negotiate encrypted audio when the device advertises it and WebCrypto is available.
+  if (S.features && S.features.audio_enc && window.SIMGateAudioV2 && S.token && S.info && S.info.device_id && window.crypto && crypto.subtle) {
+    try {
+      A.keyOut = await SIMGateAudioV2.deriveKey(S.token, S.info.device_id, 'out');
+      A.keyIn = await SIMGateAudioV2.deriveKey(S.token, S.info.device_id, 'in');
+      A.txPrefix = SIMGateAudioV2.randomPrefix();
+      A.encOn = true;
+    } catch (e) { A.keyOut = A.keyIn = null; A.encOn = false; }
+    if (gen !== A.gen) return;
+  }
   const ac = primeAudioContext();
   if (!ac) { setAudioState('浏览器不支持音频'); return; }
   if (ac.state === 'suspended') { try { await ac.resume(); } catch (e) {} }
@@ -847,6 +893,7 @@ function stopAudioInternal() {
   try { if (A.playNode) A.playNode.disconnect(); } catch (e) {}
   A.micSrc = A.micNode = A.micZero = A.playNode = null;
   A.playBuf = null; A.playPos = 0; A.micQ = []; A.upT0 = 0; A.upSent = 0;
+  A.keyIn = A.keyOut = null; A.txSeq = 0; A.txPrefix = null; A.encOn = false;
 }
 
 function stopAudio(keepMic) {

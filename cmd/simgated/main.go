@@ -24,7 +24,7 @@ import (
 	"simgate/internal/server"
 )
 
-const version = "0.8.1" // keep in sync with ios/SIMGate.xcodeproj MARKETING_VERSION
+const version = "0.9.0" // keep in sync with ios/SIMGate.xcodeproj MARKETING_VERSION
 
 func defaultPairFile() string {
 	return filepath.Join(os.TempDir(), "simgate-pair.json")
@@ -83,6 +83,7 @@ func runDaemon(args []string) int {
 	relayAddr := fs.String("relay", "", "relay control address host:port (optional)")
 	relayID := fs.String("relay-id", "", "device ID on the relay (default: device id)")
 	relaySecret := fs.String("relay-secret", "", "shared secret for the relay")
+	relayFP := fs.String("relay-fp", "", "relay control certificate SHA-256 fingerprint (hex) enabling TLS on the tunnel")
 	useMDNS := fs.Bool("mdns", true, "announce _simgate._tcp via mDNS/Bonjour")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -149,6 +150,7 @@ func runDaemon(args []string) int {
 			Addr:     *relayAddr,
 			ID:       id,
 			Secret:   *relaySecret,
+			Pin:      *relayFP,
 			LocalAPI: localAddr(*listen),
 			OnState: func(state, errMsg string) {
 				srv.SetRelay(state, errMsg)

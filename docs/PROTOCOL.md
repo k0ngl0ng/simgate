@@ -7,10 +7,11 @@
 ### 1.1 获取配对码（设备端本地）
 
 ```sh
-simgated pair            # 写 /tmp/simgate-pair.json：{"code":"123456","expires":<unix>}
+simgated pair            # 写 /tmp/simgate-pair.json：{"code_hash":"<sha256 hex>","expires":<unix>}
 ```
 
-码 6 位数字，默认 120 秒有效，一次使用后立即删除。
+码 6 位数字，默认 120 秒有效，一次使用后立即删除。**配对码文件只保存哈希**
+（`sha256("simgate-pair/v1:" + code)`），不落盘明文；码本身只打印在生成它的终端上。
 
 ### 1.2 配对
 
@@ -34,7 +35,12 @@ Content-Type: application/json
 
 失败：
 - `403` `{"error":"配对未开启或已过期…"}` — 没有配对码 / 已过期 / 已用
-- `403` `{"error":"配对码不正确"}`
+- `403` `{"error":"配对码不正确"}` — 码错误（计入失败次数）
+- `429` `{"error":"配对尝试过于频繁，请稍后再试"}`，带 `Retry-After: <秒>` — 触发限速/锁定
+
+限速规则（按来源 IP；经 relay 转发时取 `X-Forwarded-For`，仅当 TCP 对端是回环地址才信任）：
+每 IP **5 次/分钟**、全局 **20 次/分钟**；同一 IP 连续 **10 次**码错误锁定 **5 分钟**，全局累计 **30 次**错误全局锁定 5 分钟；
+配对成功清零失败计数。每次请求（包括窗口关闭时）都消耗配额，防止在线枚举 6 位码。
 
 ### 1.3 鉴权
 
@@ -53,10 +59,10 @@ Authorization: Bearer <token>
 ```json
 {"product":"SIMGate","version":"0.1.0","device_id":"bd17e4b9","name":"F50","backend":"at","paired":true,
  "audio":true,"https":"8443",
- "features":{"hold":true,"sms_delete":true,"region":true}}
+ "features":{"hold":true,"sms_delete":true,"region":true,"audio_enc":true}}
 ```
 
-`features` 告知客户端可选能力：`hold`（通话保持/恢复）、`sms_delete`（删除模块侧短信）、`region`（离线归属地查询）。
+`features` 告知客户端可选能力：`hold`（通话保持/恢复）、`sms_delete`（删除模块侧短信）、`region`（离线归属地查询）、`audio_enc`（语音音频 v2 端到端加密帧，见 §4）。
 
 ### GET /api/v1/status
 
@@ -130,7 +136,7 @@ HTTP 504 {"error":"拨号结果未确认，请先查看通话状态，不要重�
 
 ### 诊断
 
-`GET /api/v1/diag` → `{"now":"...","count":N,"lines":["HH:MM:SS.mmm …"]}`，返回最近 800 条内存日志：`call.update`/`sms.new` 事件、SSE 连接开关、`dial/answer/hangup/dtmf/hold/resume`、短信发送/删除结果与配对。空闲 `status` 轮询不再记录（仅通话进行中或基带报错时记一行），避免把 800 行环形缓冲刷满。用于排查「来电不响」：可判断设备是否发出 `ringing` 事件、App 是否还在轮询/保持 SSE。
+`GET /api/v1/diag` → `{"now":"...","count":N,"lines":["HH:MM:SS.mmm …"],"audio":[{"call":"...","enc":true,"started_at":"...","out_frames":N,"out_bytes":N,"in_frames":N,"in_bytes":N,"dropped":N}]}`，返回最近 800 条内存日志与每个通话的音频帧计数（`out_*` 下行、`in_*` 上行、`dropped` 校验/解码失败帧数；保留最近 32 个通话）。日志：`call.update`/`sms.new` 事件、SSE 连接开关、`dial/answer/hangup/dtmf/hold/resume`、短信发送/删除结果与配对。空闲 `status` 轮询不再记录（仅通话进行中或基带报错时记一行），避免把 800 行环形缓冲刷满。用于排查「来电不响」：可判断设备是否发出 `ringing` 事件、App 是否还在轮询/保持 SSE。
 
 > 挂断/接听是幂等的：对已结束的通话调用 `hangup` 返回 `200 {"ok":true}`；`answer` 对已结束的通话返回 `502 {"error":"通话已结束"}`，对已接通通话返回成功。
 
@@ -158,26 +164,55 @@ data: {"type":"status","status":{...}}
 
 客户端每 5 秒可再轮询一次 `/status` 作为兜底。服务端每 20 秒发一行 `: ping` 心跳。
 
-## 4. 语音音频（实验性）
+## 4. 语音音频
 
 - 格式：**PCM，8 kHz，单声道，S16LE（小端有符号 16 位）**，16000 字节/秒
 - 下行（设备→客户端）：`GET /api/v1/audio/out?call=<callID>`，`application/octet-stream`，持续分块（chunked），随通话结束而结束
-- 上行（客户端→设备）：`POST /api/v1/audio/in?call=<callID>`，原始 body 流，可多次追加
+- 上行（客户端→设备）：`POST /api/v1/audio/in?call=<callID>`，body 流，可多次追加
+
+### 4.1 加密帧（audio v2，`?enc=v2`）
+
+`/api/v1/info` 的 `features.audio_enc` 为 `true` 时，客户端在两端 URL 加 `&enc=v2`，传输加密的帧流（v0.9.0 起 Web 控制台与 iOS build 31 默认启用）；省略 `enc` 仍为旧版裸 PCM（向后兼容旧 App，仅适合可信局域网/带 TLS 的隧道）。
+
+- 密钥：`key = HKDF-SHA256(ikm = ASCII(hex(sha256(token))), salt = "simgate-audio/v2/" + deviceID, info = "out" | "in")`，32 字节 AES-256-GCM 密钥；`out` 用于设备→客户端，`in` 用于客户端→设备。设备端只保存 `token_hash`，无需额外持久化密钥。
+- 帧格式（大端）：
+
+| 偏移 | 长度 | 字段 |
+|---|---|---|
+| 0 | 1 | `type`（1 = PCM） |
+| 1 | 4 | `seq`（uint32，从 1 递增，同一流内严格递增） |
+| 5 | 4 | `ts`（uint32，Unix 毫秒截断） |
+| 9 | 2 | `len`（uint16，负载字节数，2..1280，偶数） |
+| 11 | 4 | `prefix`（每流随机 4 字节） |
+| 15 | len | AES-256-GCM 密文（AAD = 前 15 字节头部） |
+| 15+len | 16 | GCM tag |
+
+- `nonce`（12 字节）= `prefix(4) || 0x00000000(4) || seq(4)`；`prefix` 每流随机，因此下行重连后 `seq` 可以从 1 重新开始而不重用 nonce。
+- 上行每个 POST 可携带 1 个或多个完整帧；下行是连续帧流。接收方必须校验 `seq` 严格递增，认证/长度失败即拒绝（上行返回 `400` 并计入 `/diag.audio.dropped`，下行断开重连）。
+- 实现：`internal/audioframe`（Go）、`internal/webui/static/audio_v2.js`（WebCrypto）、`ios/SIMGate/AudioFrame.swift`（CryptoKit）。三者共用测试向量：key=`DeriveKey("0123…cdef","58db19c4","out")`、`seq=1`、`ts=1000`、`prefix=11223344`、payload=`1000f0ff` → 帧 `0100000001000003e8000411223344fe244383e91385d80e689327c5dd5cca8262d307`（`go test ./internal/audioframe` 与 `node _dev/audio_v2_test.mjs` 均校验）。
 - 无音频通路时返回 `501 {"error":"modem: voice audio not available"}`
 - 建立时机（E5 后端）：外呼只在 `ringing-out`（App 侧 `alerting`，设备语音场景切到回铃音 Profile）与 `active` 才可打开 PCM，下行承载回铃音、彩铃、忙音等早期媒体，通话接通后同一会话继续使用；`dialing` 阶段无早期媒体且打开会在 Profile 切换时被杀，因此不在 `dialing` 期拉流（App 此时只预热引擎）。来电在 `active`（接通）后才打开，设备端本地铃声不会进入下行。未到可打开阶段时返回 `501`（`通话尚未接通` / `通话尚未稳定`），客户端保留引擎稍后重试。状态来源为 `/run/e5-voice-audio/status.json` 的 `active` 与 `calls[]`（`id`/`direction`/`state`）
-- 裸 PCM 未加密：只在可信局域网或加密隧道中使用
+- 不传 `enc=v2`（或老设备没有 `audio_enc`）时仍为裸 PCM：只在可信局域网或加密隧道中使用
 
 ## 5. 中继协议
 
 ### 5.1 设备 → 中继（控制连接）
 
-设备主动 TCP 连接 relay 的控制端口（默认 `:7443`），首行握手：
+设备主动 TCP 连接 relay 的控制端口（默认 `:7443`）。**默认启用 TLS**（v0.9.0 起）：relay 启动时在 `-tls-dir`（默认 `./relay-tls`）生成/加载自签证书 `relay-cert.pem` / `relay-key.pem`（ECDSA P-256，10 年），并在日志打印证书 DER 的 SHA-256 指纹；设备用 `-relay-fp <指纹>` 精确固定该证书（不依赖系统 CA），TLS 内首行握手：
 
 ```
 SIMGATE/1 <deviceID> <secret>\n
 ```
 
-随后在同一连接上运行 [Yamux](https://github.com/hashicorp/yamux)（对称多路复用）。relay 校验 `deviceID/secret`，拒绝不匹配的连接。
+随后在同一 TLS 连接上运行 [Yamux](https://github.com/hashicorp/yamux)（对称多路复用，整条隧道含 SSE 与音频均被 TLS 1.2/1.3 AES-GCM 保护）。relay 校验 `deviceID/secret`，拒绝不匹配的连接。设备未配 `-relay-fp` 或指纹不匹配时无法建立隧道；relay 可用 `-no-tls` 临时接受明文（仅兼容旧设备，不推荐）。
+
+设备端启动示例：
+
+```sh
+simgated -modem e5 -listen 0.0.0.0:8080 -tls-addr :8443 \
+  -relay relay.example.com:7443 -relay-id <deviceID> -relay-secret <secret> \
+  -relay-fp <64位hex指纹>
+```
 
 ### 5.2 中继 → 设备（每请求一个 Yamux 流）
 

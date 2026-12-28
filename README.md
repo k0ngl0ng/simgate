@@ -183,8 +183,9 @@ simgated -modem e5 -listen 0.0.0.0:8080 -state /etc/simgate -name "Changxing-60"
 
 - 配对码一次性、120 秒过期、6 位数字；默认只在首次无客户端时自动生成。
 - Token 为 32 字节随机数，服务端只存 SHA-256；可在 PWA「设备」页移除客户端（立即失效）。
-- 音频是**明文 PCM**，配对加密不保护媒体；只能在可信局域网/隧道内使用。
-- 不要把设备 API（8080）或裸 relay 暴露到公网明文；用 HTTPS 终止或 VPN。
+- 语音音频默认走 **audio v2 端到端加密帧**（HKDF-SHA256 派生密钥 + AES-256-GCM，见 `docs/PROTOCOL.md §4.1`）；旧客户端不传 `enc=v2` 时退回裸 PCM，仅适合可信局域网。
+- relay 设备隧道默认 **TLS + 证书指纹固定**（`simgaterelay` 启动打印指纹，`simgated -relay-fp <指纹>`）；不建议再用 `-no-tls` 明文。
+- 配对码只落盘哈希，`/api/v1/pair` 有按 IP/全局限速与 10 次错误锁定 5 分钟；不要把设备 API（8080）直接暴露公网，外网请走 relay 或 VPN。
 - 拨打紧急号码请用原生手机网络，本软件不保证可用性。
 
 ## 项目结构
@@ -207,7 +208,7 @@ docs/                ARCHITECTURE.md / PROTOCOL.md / DEPLOY.md / DEVICE-DEPLOY.m
 | Mock 后端、配对、短信、拨号控制、SSE、中继、PWA | ✅ 已实现并有单测/冒烟验证 |
 | AT 后端（文本模式 UCS2、CLCC 轮询） | ✅ 已实现，**待真机验证**（不同基带 AT 兼容性有差异） |
 | **E5 后端（长行 60 / e5root：mmcli + e5-sms）** | ✅ 真机验证：状态/短信收发/SSE/拨号/挂断 |
-| **E5 双向通话 PCM 桥（`hw:0,9`/`hw:0,18`）** | ✅ 真机验证：下行动 8k PCM、上行注入、挂断恢复混音器、DSP 保持 running；iPhone 实机（17e / 17 Air，v0.8.1 build 27）复测通过：接通前回铃音/彩铃、免提、静音、通话音量均正常 |
+| **E5 双向通话 PCM 桥（`hw:0,9`/`hw:0,18`）** | ✅ 真机验证：下行动 8k PCM、上行注入、挂断恢复混音器、DSP 保持 running；iPhone 实机（17e / 17 Air，v0.8.1 build 27 四项通话音频；build 30 保持/恢复、归属地、短信删除、双向录音）复测通过 |
 | **自带本地 CA + HTTPS（`:8443`）+ `/setup` 引导** | ✅ 已实现并在设备运行，`/ca.crt`、`/setup`、`/info` 正常 |
 | **PWA 双向语音 + 来电铃声/振动** | ✅ 已实现（HTTPS 下自动/手动开关音频；SSE + 5s 轮询兜底） |
 | 语音 PCM（arecord/aplay） | ✅ AT/Mock 后端沿用 |

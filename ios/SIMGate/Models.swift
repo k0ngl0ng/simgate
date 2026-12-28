@@ -6,10 +6,12 @@ struct DeviceFeatures: Codable, Equatable {
     var hold: Bool?
     var smsDelete: Bool?
     var region: Bool?
+    var audioEnc: Bool?
 
     enum CodingKeys: String, CodingKey {
         case hold, region
         case smsDelete = "sms_delete"
+        case audioEnc = "audio_enc"
     }
 }
 

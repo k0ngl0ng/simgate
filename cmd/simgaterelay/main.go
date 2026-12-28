@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +23,8 @@ func main() {
 	httpAddr := flag.String("http", ":8080", "app-facing HTTP listen address")
 	devices := flag.String("devices", "", "comma separated id:secret pairs")
 	devicesFile := flag.String("devices-file", "", "JSON file: {\"deviceID\":\"secret\"}")
+	tlsDir := flag.String("tls-dir", "relay-tls", "directory holding relay-cert.pem / relay-key.pem (generated if missing)")
+	noTLS := flag.Bool("no-tls", false, "accept plaintext device tunnels (insecure, legacy only)")
 	flag.Parse()
 
 	list := map[string]string{}
@@ -60,11 +63,24 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	srv := relay.NewServer(relay.ServerConfig{
+	cfg := relay.ServerConfig{
 		ControlAddr: *control,
 		HTTPAddr:    *httpAddr,
 		Devices:     list,
-	})
+	}
+	if !*noTLS {
+		certFile, keyFile, fp, err := relay.EnsureCert(*tlsDir)
+		if err != nil {
+			log.Fatalf("relay tls cert: %v", err)
+		}
+		cfg.ControlCert, cfg.ControlKey = certFile, keyFile
+		log.Printf("relay: control TLS enabled (cert %s)", certFile)
+		log.Printf("relay: certificate SHA-256 fingerprint: %s", fp)
+		log.Printf("relay: configure devices with: simgated -relay <host:%s> -relay-id <id> -relay-secret <secret> -relay-fp %s", portOf(*control), fp)
+	} else {
+		log.Printf("relay: WARNING -no-tls: device tunnel is plaintext")
+	}
+	srv := relay.NewServer(cfg)
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -77,4 +93,15 @@ func main() {
 		log.Println("relay stopped:", err)
 	}
 	time.Sleep(100 * time.Millisecond)
+}
+
+func portOf(addr string) string {
+	i := strings.LastIndexByte(addr, ':')
+	if i < 0 || i == len(addr)-1 {
+		return "7443"
+	}
+	if _, err := strconv.Atoi(addr[i+1:]); err != nil {
+		return "7443"
+	}
+	return addr[i+1:]
 }

@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import CryptoKit
 import Security
 import UIKit
 
@@ -90,6 +91,15 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     /// Adaptive downlink gain state (guarded by downLock).
     private var dlEnv: Float = 0
     private var dlGain: Float = 2.0
+
+    // Audio v2 (encrypted frames, see AudioFrame.swift). Keys are derived per
+    // call from the bearer token; txPrefix is random per session.
+    private var audioEnc = false
+    private var keyOut: SymmetricKey?
+    private var keyIn: SymmetricKey?
+    private var txPrefix: UInt32 = 0
+    /// Partial downlink frame bytes, guarded by downLock.
+    private var encBuf = Data()
 
     // Self-healing / diagnostics state
     private var callKitOwned = false      // CallKit activated the session; never deactivate it
@@ -274,7 +284,24 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         errorText = nil
         lastHTTPStatus = 0
 
-        note("start call=\(callID) gen=\(gen) app=\(Self.appStateLabel(UIApplication.shared.applicationState)) prewarmed=\(engine?.isRunning == true ? 1 : 0) ckReported=\(CallKitBridge.shared.reportedCount) speaker=\(speakerOn ? 1 : 0)")
+        // Audio v2: derive per-direction keys from the bearer token; fall
+        // back to plaintext with older devices or missing device_id.
+        if let ko = api.audioKey(direction: "out"), let ki = api.audioKey(direction: "in") {
+            audioEnc = true
+            keyOut = ko
+            keyIn = ki
+            txPrefix = UInt32.random(in: 0...UInt32.max)
+            downLock.lock()
+            encBuf.removeAll(keepingCapacity: true)
+            downLock.unlock()
+        } else {
+            audioEnc = false
+            keyOut = nil
+            keyIn = nil
+            txPrefix = 0
+        }
+
+        note("start call=\(callID) gen=\(gen) enc=\(audioEnc ? AudioFrame.version : "plain") app=\(Self.appStateLabel(UIApplication.shared.applicationState)) prewarmed=\(engine?.isRunning == true ? 1 : 0) ckReported=\(CallKitBridge.shared.reportedCount) speaker=\(speakerOn ? 1 : 0)")
         note("before: " + Self.sessionSummary())
 
         let granted = await requestMicPermission()
@@ -465,6 +492,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         downDelegate = nil
         downLock.lock()
         carry.removeAll(keepingCapacity: false)
+        encBuf.removeAll(keepingCapacity: false)
         pendingDownFrames = 0
         dlBytes = 0
         dlChunks = 0
@@ -990,7 +1018,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private func startDownlink(api: APIClient, callID: String) {
         let req: URLRequest
         do {
-            req = try api.audioOutRequest(callID: callID)
+            req = try api.audioOutRequest(callID: callID, enc: audioEnc)
         } catch {
             errorText = error.localizedDescription
             stopInternal()
@@ -1059,7 +1087,57 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         stopInternal()
     }
 
+    /// Entry point for downlink bytes from URLSession. In audio v2 mode the
+    /// stream is a sequence of AES-GCM frames: reassemble, verify, decrypt,
+    /// then hand the plaintext PCM to processDownlinkPCM.
     private func handleDownlink(_ data: Data) {
+        guard !data.isEmpty else { return }
+        guard audioEnc, let key = keyOut else {
+            processDownlinkPCM(data)
+            return
+        }
+        downLock.lock()
+        encBuf.append(data)
+        if encBuf.count > 96 * 1024 { // 1.5 s+ of unconsumed frame bytes: resync
+            encBuf.removeAll(keepingCapacity: true)
+            downLock.unlock()
+            return
+        }
+        var frames: [Data] = []
+        var bad: String?
+        while encBuf.count >= AudioFrame.headerLen {
+            let h = [UInt8](encBuf.prefix(AudioFrame.headerLen))
+            guard h[0] == AudioFrame.typePCM else { bad = "frame type \(h[0])"; break }
+            let len = Int(h[9]) << 8 | Int(h[10])
+            guard len >= 2, len <= AudioFrame.maxPayload, len % 2 == 0 else { bad = "frame len \(len)"; break }
+            let total = AudioFrame.headerLen + len + AudioFrame.tagLen
+            if encBuf.count < total { break }
+            frames.append(Data(encBuf.prefix(total)))
+            encBuf.removeFirst(total)
+        }
+        downLock.unlock()
+        if let bad {
+            noteAsync("downlink \(bad)")
+            Task { @MainActor in
+                self.errorText = "音频帧无效：" + bad
+                self.stopInternal()
+            }
+            return
+        }
+        for f in frames {
+            guard let fr = AudioFrame.open(key: key, frame: f) else {
+                noteAsync("downlink frame auth failed (\(f.count)B)")
+                Task { @MainActor in
+                    self.errorText = "音频帧校验失败"
+                    self.stopInternal()
+                }
+                return
+            }
+            processDownlinkPCM(fr.payload)
+        }
+    }
+
+    private func processDownlinkPCM(_ data: Data) {
         guard !data.isEmpty else { return }
         var first = false
         var statLine: String?
@@ -1177,6 +1255,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     @MainActor
     private func ensureUplink(api: APIClient, callID: String) {
         guard uplinkTask == nil else { return }
+        let enc = audioEnc
+        let keyInLocal = keyIn
+        let prefixLocal = txPrefix
         uplinkTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             var next = DispatchTime.now().uptimeNanoseconds
@@ -1184,11 +1265,19 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             var fail = 0
             var lastErr = ""
             var lastStat = DispatchTime.now().uptimeNanoseconds
+            var seq: UInt32 = 0
             while !Task.isCancelled {
                 let chunk = self.takeUplinkChunk()
                 do {
-                    var req = try api.audioInRequest(callID: callID)
-                    req.httpBody = CallAudio.pcmData(from: chunk)
+                    var req = try api.audioInRequest(callID: callID, enc: enc)
+                    let pcm = CallAudio.pcmData(from: chunk)
+                    if enc, let key = keyInLocal {
+                        seq &+= 1
+                        let ts = UInt32(truncatingIfNeeded: UInt64(Date().timeIntervalSince1970 * 1000))
+                        req.httpBody = try AudioFrame.seal(key: key, seq: seq, ts: ts, prefix: prefixLocal, payload: pcm)
+                    } else {
+                        req.httpBody = pcm
+                    }
                     req.timeoutInterval = 6
                     _ = try await api.session.data(for: req)
                     ok += 1

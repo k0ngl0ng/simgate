@@ -12,6 +12,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/subtle"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log"
@@ -33,6 +34,11 @@ type ServerConfig struct {
 	ControlAddr string            // device tunnel listener, e.g. ":7443"
 	HTTPAddr    string            // app-facing HTTP, e.g. ":8080"
 	Devices     map[string]string // deviceID -> shared secret
+	// ControlCert/ControlKey enable TLS on the device tunnel (P0-1). Devices
+	// pin the certificate SHA-256 fingerprint (-relay-fp). Leave both empty to
+	// accept plaintext connections (legacy, not recommended).
+	ControlCert string
+	ControlKey  string
 }
 
 // Server is the relay.
@@ -84,10 +90,24 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) acceptLoop(ctx context.Context, ln net.Listener) {
+	var tlsCfg *tls.Config
+	if s.cfg.ControlCert != "" || s.cfg.ControlKey != "" {
+		cert, err := tls.LoadX509KeyPair(s.cfg.ControlCert, s.cfg.ControlKey)
+		if err != nil {
+			log.Printf("relay: control TLS disabled: %v", err)
+			return
+		}
+		tlsCfg = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	} else {
+		log.Printf("relay: WARNING device tunnel is plaintext (no -tls-cert/-tls-key); configure TLS and -relay-fp on devices")
+	}
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			return
+		}
+		if tlsCfg != nil {
+			c = tls.Server(c, tlsCfg)
 		}
 		go s.handleDevice(ctx, c)
 	}

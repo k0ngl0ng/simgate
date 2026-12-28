@@ -21,10 +21,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"simgate/internal/audioframe"
 	"simgate/internal/modem"
 	"simgate/internal/region"
 	"simgate/internal/webui"
@@ -57,10 +59,13 @@ type stateFile struct {
 	Clients  []Client `json:"clients"`
 }
 
-// PairCode is the on-disk pairing window written by `simgated pair`.
+// PairCode is the pairing window written by `simgated pair`. The on-disk JSON
+// only contains the code's SHA-256 (code_hash), never the code itself; Code is
+// populated in memory for the caller that generated the window.
 type PairCode struct {
-	Code    string `json:"code"`
-	Expires int64  `json:"expires"`
+	CodeHash string `json:"code_hash,omitempty"`
+	Expires  int64  `json:"expires"`
+	Code     string `json:"-"`
 }
 
 type relaStatus struct {
@@ -89,6 +94,11 @@ type Server struct {
 	inMu    sync.Mutex
 	inSeen  map[string]bool // call ids whose first uplink POST was logged
 
+	pairLim *pairLimiter
+
+	audioStatMu sync.Mutex
+	audioStats  map[string]*AudioStat
+
 	relayMu sync.Mutex
 	relay   string
 
@@ -115,13 +125,15 @@ func New(cfg Config, m modem.Modem) (*Server, error) {
 		cfg.PairFile = filepath.Join(os.TempDir(), "simgate-pair.json")
 	}
 	s := &Server{
-		cfg:       cfg,
-		modem:     m,
-		mux:       http.NewServeMux(),
-		subs:      map[int]chan modem.Event{},
-		audio:     map[string]modem.AudioSession{},
-		inSeen:    map[string]bool{},
-		startedAt: time.Now(),
+		cfg:        cfg,
+		modem:      m,
+		mux:        http.NewServeMux(),
+		subs:       map[int]chan modem.Event{},
+		audio:      map[string]modem.AudioSession{},
+		inSeen:     map[string]bool{},
+		audioStats: map[string]*AudioStat{},
+		pairLim:    newPairLimiter(),
+		startedAt:  time.Now(),
 	}
 	// Voice-path events (tap spawns/exits, ALSA stderr, recycles, session
 	// open/close) go into the same in-memory diagnostic ring as API events.
@@ -205,13 +217,20 @@ func (s *Server) HasClients() bool {
 	return len(s.clients) > 0
 }
 
+// hashPairCode returns the value stored in the pair file for a 6-digit code.
+func hashPairCode(code string) string {
+	return sha256Hex("simgate-pair/v1:" + strings.TrimSpace(code))
+}
+
 // WritePairFile writes a fresh 6-digit pairing code valid for ttl to path.
-// It is used both by the running daemon and by `simgated pair`.
+// Only the code's hash is written to disk (the code itself is returned in
+// memory to the caller). Used by the running daemon and by `simgated pair`.
 func WritePairFile(path string, ttl time.Duration) (PairCode, error) {
 	if ttl <= 0 {
 		ttl = 120 * time.Second
 	}
-	pc := PairCode{Code: fmt.Sprintf("%06d", randInt(1000000)), Expires: time.Now().Add(ttl).Unix()}
+	code := fmt.Sprintf("%06d", randInt(1000000))
+	pc := PairCode{Code: code, CodeHash: hashPairCode(code), Expires: time.Now().Add(ttl).Unix()}
 	b, _ := json.Marshal(pc)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return pc, err
@@ -309,6 +328,7 @@ func (s *Server) handleDiag(w http.ResponseWriter, r *http.Request, c *Client) {
 		"now":   time.Now().Format(time.RFC3339Nano),
 		"count": len(lines),
 		"lines": lines,
+		"audio": s.audioStatsSnapshot(),
 	})
 }
 
@@ -586,11 +606,24 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 			"hold":       true,
 			"sms_delete": true,
 			"region":     true,
+			"audio_enc":  true,
 		},
 	})
 }
 
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if ok, retry, why := s.pairLim.allow(ip); !ok {
+		secs := int(retry.Seconds()) + 1
+		if secs < 1 {
+			secs = 1
+		}
+		s.diagf("pair rejected: rate limited ip=%s reason=%s retry=%ds", ip, why, secs)
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeErr(w, http.StatusTooManyRequests, "配对尝试过于频繁，请稍后再试")
+		return
+	}
+	s.pairLim.recordAttempt(ip)
 	var req struct {
 		Code string `json:"code"`
 		Name string `json:"name"`
@@ -603,11 +636,15 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		req.Name = "device"
 	}
 	pc, err := readPairCode(s.cfg.PairFile)
-	if err != nil || pc.Code == "" || time.Now().Unix() > pc.Expires {
+	if err != nil || pc.CodeHash == "" || time.Now().Unix() > pc.Expires {
+		s.diagf("pair denied ip=%s: window closed or expired", ip)
 		writeErr(w, http.StatusForbidden, "配对未开启或已过期：请在设备上运行 `simgated pair`")
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Code)), []byte(pc.Code)) != 1 {
+	got := hashPairCode(req.Code)
+	if subtle.ConstantTimeCompare([]byte(got), []byte(pc.CodeHash)) != 1 {
+		s.pairLim.recordResult(ip, false)
+		s.diagf("pair failed ip=%s: wrong code", ip)
 		writeErr(w, http.StatusForbidden, "配对码不正确")
 		return
 	}
@@ -620,7 +657,8 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "保存配对信息失败")
 		return
 	}
-	s.diagf("paired client %s (%s)", c.Name, c.ID)
+	s.pairLim.recordResult(ip, true)
+	s.diagf("paired client %s (%s) ip=%s", c.Name, c.ID, ip)
 	_ = os.Remove(s.cfg.PairFile) // one-shot code
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":     token,
@@ -640,7 +678,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, c *Client)
 		calls = []modem.Call{}
 	}
 	pairOpen := false
-	if pc, err := readPairCode(s.cfg.PairFile); err == nil && pc.Code != "" && time.Now().Unix() <= pc.Expires {
+	if pc, err := readPairCode(s.cfg.PairFile); err == nil && pc.CodeHash != "" && time.Now().Unix() <= pc.Expires {
 		pairOpen = true
 	}
 	// Do not log idle status polls: with 2 s app polling the 800-line ring
@@ -978,6 +1016,11 @@ func (s *Server) handleAudioOut(w http.ResponseWriter, r *http.Request, c *Clien
 		writeErr(w, http.StatusBadRequest, "需要 call 参数")
 		return
 	}
+	enc := r.URL.Query().Get("enc")
+	if enc != "" && enc != audioframe.Version {
+		writeErr(w, http.StatusBadRequest, "不支持的音频编码版本: "+enc)
+		return
+	}
 	t0 := time.Now()
 	opened := make(chan struct{})
 	leave := make(chan struct{})
@@ -1007,9 +1050,33 @@ func (s *Server) handleAudioOut(w http.ResponseWriter, r *http.Request, c *Clien
 	fl, _ := w.(http.Flusher)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
+	if enc == audioframe.Version {
+		w.Header().Set("X-SIMGate-Audio", audioframe.Version)
+	}
 	w.WriteHeader(http.StatusOK)
 	if fl != nil {
 		fl.Flush()
+	}
+	var fw *audioframe.Writer
+	if enc == audioframe.Version {
+		key := audioframe.DeriveKey(c.TokenHash, s.cfg.DeviceID, "out")
+		s.audioStatAdd(callID, func(st *AudioStat) { st.Enc = true })
+		fw = audioframe.NewWriter(key, func(frame []byte) error {
+			if _, werr := w.Write(frame); werr != nil {
+				return werr
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+			s.audioStatAdd(callID, func(st *AudioStat) {
+				st.OutFrames++
+				st.OutBytes += int64(len(frame))
+			})
+			return nil
+		})
+		s.diagf("audio/out call=%s by %s enc=%s", callID, c.Name, audioframe.Version)
+	} else {
+		s.audioStatAdd(callID, nil)
 	}
 	s.diagf("audio/out call=%s by %s 200 sent at +%dms", callID, c.Name, time.Since(t0).Milliseconds())
 	var total int64
@@ -1038,12 +1105,24 @@ func (s *Server) handleAudioOut(w http.ResponseWriter, r *http.Request, c *Clien
 				first = false
 				s.diagf("audio/out call=%s first pcm %dB at +%dms", callID, n, time.Since(t0).Milliseconds())
 			}
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				s.diagf("audio/out call=%s write failed: %v", callID, werr)
-				return
-			}
-			if fl != nil {
-				fl.Flush()
+			if fw != nil {
+				// One PCM chunk -> one or more encrypted frames.
+				if werr := fw.WritePCM(buf[:n], uint32(time.Now().UnixMilli())); werr != nil {
+					s.diagf("audio/out call=%s write failed: %v", callID, werr)
+					return
+				}
+			} else {
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					s.diagf("audio/out call=%s write failed: %v", callID, werr)
+					return
+				}
+				if fl != nil {
+					fl.Flush()
+				}
+				s.audioStatAdd(callID, func(st *AudioStat) {
+					st.OutFrames++
+					st.OutBytes += int64(n)
+				})
 			}
 			total += int64(n)
 		}
@@ -1058,6 +1137,11 @@ func (s *Server) handleAudioIn(w http.ResponseWriter, r *http.Request, c *Client
 	callID := r.URL.Query().Get("call")
 	if callID == "" {
 		writeErr(w, http.StatusBadRequest, "需要 call 参数")
+		return
+	}
+	enc := r.URL.Query().Get("enc")
+	if enc != "" && enc != audioframe.Version {
+		writeErr(w, http.StatusBadRequest, "不支持的音频编码版本: "+enc)
 		return
 	}
 	a, err := s.audioFor(r.Context(), callID)
@@ -1079,8 +1163,53 @@ func (s *Server) handleAudioIn(w http.ResponseWriter, r *http.Request, c *Client
 	s.inSeen[callID] = true
 	s.inMu.Unlock()
 	if firstPost {
-		s.diagf("audio/in call=%s by %s first POST", callID, c.Name)
+		s.diagf("audio/in call=%s by %s first POST enc=%q", callID, c.Name, enc)
 	}
+
+	// Encrypted, authenticated frames (audio v2).
+	if enc == audioframe.Version {
+		key := audioframe.DeriveKey(c.TokenHash, s.cfg.DeviceID, "in")
+		s.audioStatAdd(callID, func(st *AudioStat) { st.Enc = true })
+		rd := audioframe.NewReader(key)
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := r.Body.Read(buf)
+			if n > 0 {
+				frames, derr := rd.Feed(buf[:n])
+				for _, f := range frames {
+					if _, werr := a.Write(f.Payload); werr != nil {
+						s.diagf("audio/in call=%s by %s WRITE FAILED after frame %d: %v", callID, c.Name, f.Seq, werr)
+						writeErr(w, http.StatusBadGateway, werr.Error())
+						return
+					}
+					s.audioStatAdd(callID, func(st *AudioStat) {
+						st.InFrames++
+						st.InBytes += int64(len(f.Payload))
+					})
+				}
+				if derr != nil {
+					s.audioStatAdd(callID, func(st *AudioStat) { st.Dropped++ })
+					s.diagf("audio/in call=%s by %s FRAME REJECTED: %v", callID, c.Name, derr)
+					writeErr(w, http.StatusBadRequest, "音频帧无效: "+derr.Error())
+					return
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		if rd.Buffered() > 0 {
+			s.audioStatAdd(callID, func(st *AudioStat) { st.Dropped++ })
+			s.diagf("audio/in call=%s by %s TRUNCATED frame: %dB left", callID, c.Name, rd.Buffered())
+			writeErr(w, http.StatusBadRequest, "音频帧不完整")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+
+	// Legacy raw PCM body (no confidentiality beyond the transport).
+	s.audioStatAdd(callID, nil)
 	buf := make([]byte, 640)
 	for {
 		n, rerr := r.Body.Read(buf)
@@ -1090,6 +1219,10 @@ func (s *Server) handleAudioIn(w http.ResponseWriter, r *http.Request, c *Client
 				writeErr(w, http.StatusBadGateway, werr.Error())
 				return
 			}
+			s.audioStatAdd(callID, func(st *AudioStat) {
+				st.InFrames++
+				st.InBytes += int64(n)
+			})
 		}
 		if rerr != nil {
 			break
