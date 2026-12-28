@@ -660,6 +660,17 @@ final class AppModel: ObservableObject {
         recomputeBadge()
     }
 
+    /// Remove one row from the local recent-calls history (Recents swipe
+    /// action). The list is local-only, so no device request is involved.
+    func deleteHistory(_ id: String) {
+        history.removeAll { $0.id == id }
+        if ackedMissedIDs.remove(id) != nil {
+            saveAckedMissed()
+        }
+        saveHistory()
+        recomputeBadge()
+    }
+
     var smsThreads: [SMSThread] {
         let groups = Dictionary(grouping: sms, by: { $0.peer })
         var out: [SMSThread] = []
@@ -699,6 +710,43 @@ final class AppModel: ObservableObject {
                 }
             } catch {
                 self.lastError = "删除失败：\(Self.shortError(error))"
+            }
+        }
+    }
+
+    /// Delete every message exchanged with `peer` (the whole conversation).
+    /// Used by the conversation-list swipe action: each message is removed on
+    /// the device too so the next status/SMS poll cannot bring it back.
+    /// Partial failures leave the failed rows in place, refresh from the
+    /// device and surface one alert instead of silently dropping them.
+    func deleteConversation(peer: String) {
+        let ids = sms.filter { $0.peer == peer }.map { $0.id }
+        guard !ids.isEmpty else { return }
+        guard let api else {
+            sms.removeAll { $0.peer == peer }
+            knownSMSIDs.subtract(ids)
+            recomputeBadge()
+            return
+        }
+        Task {
+            var failed = 0
+            var unconfirmed: String?
+            for id in ids {
+                do {
+                    try await api.deleteSMS(id: id)
+                    self.sms.removeAll { $0.id == id }
+                    self.knownSMSIDs.remove(id)
+                } catch let e as APIError {
+                    failed += 1
+                    if e.code == "unconfirmed" { unconfirmed = e.message }
+                } catch {
+                    failed += 1
+                }
+            }
+            self.recomputeBadge()
+            if failed > 0 {
+                self.lastError = unconfirmed ?? "有 \(failed) 条短信删除失败，请稍后重试"
+                await self.refreshSMS()
             }
         }
     }

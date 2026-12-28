@@ -5,6 +5,7 @@ struct MessagesView: View {
     @EnvironmentObject var model: AppModel
     @State private var path: [ConversationRoute] = []
     @State private var showCompose = false
+    @State private var pendingDeletePeer: String?
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -17,17 +18,22 @@ struct MessagesView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(model.smsThreads) { thread in
-                                NavigationLink(value: ConversationRoute(peer: thread.peer)) {
-                                    ThreadRow(thread: thread, title: model.displayName(for: thread.peer))
+                    List {
+                        ForEach(model.smsThreads) { thread in
+                            NavigationLink(value: ConversationRoute(peer: thread.peer)) {
+                                ThreadRow(thread: thread, title: model.displayName(for: thread.peer))
+                            }
+                            .listRowInsets(EdgeInsets())
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) {
+                                    pendingDeletePeer = thread.peer
+                                } label: {
+                                    Label("删除", systemImage: "trash")
                                 }
-                                .buttonStyle(.plain)
-                                Divider().padding(.leading, 74)
                             }
                         }
                     }
+                    .listStyle(.plain)
                 }
             }
             .background(Color(uiColor: .systemBackground))
@@ -58,7 +64,27 @@ struct MessagesView: View {
             }
             .onAppear { consumePending() }
             .onChange(of: model.pendingSMS) { _ in consumePending() }
+            .alert("删除对话？", isPresented: Binding(
+                get: { pendingDeletePeer != nil },
+                set: { if !$0 { pendingDeletePeer = nil } }
+            )) {
+                Button("删除", role: .destructive) {
+                    if let peer = pendingDeletePeer {
+                        model.deleteConversation(peer: peer)
+                    }
+                    pendingDeletePeer = nil
+                }
+                Button("取消", role: .cancel) { pendingDeletePeer = nil }
+            } message: {
+                Text(deleteConversationMessage)
+            }
         }
+    }
+
+    private var deleteConversationMessage: String {
+        guard let peer = pendingDeletePeer else { return "" }
+        let n = model.sms.filter { $0.peer == peer }.count
+        return "将删除与 \(model.displayName(for: peer)) 的 \(n) 条短信（本机及模块），无法撤销。"
     }
 
     /// A contact card or `simgate://sms` link asked to open a conversation:
@@ -100,9 +126,6 @@ struct ThreadRow: View {
                     Text(DateFmt.timeShort(thread.last.date))
                         .font(.system(size: 14))
                         .foregroundColor(.secondary)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(Color(uiColor: .tertiaryLabel))
                 }
                 Text(preview)
                     .font(.system(size: 15))
@@ -147,35 +170,66 @@ struct ConversationView: View {
         model.sms.filter { $0.peer == peer }.sorted { $0.date < $1.date }
     }
 
+    private var rows: [MessageRowItem] {
+        var out: [MessageRowItem] = []
+        for (i, m) in messages.enumerated() {
+            let prev = i > 0 ? messages[i - 1] : nil
+            let showHeader = prev == nil || !Calendar.current.isDate(prev!.date, inSameDayAs: m.date)
+            out.append(MessageRowItem(id: m.id,
+                                      sms: m,
+                                      header: showHeader ? DateFmt.dayHeader(m.date) : nil,
+                                      isLastOut: i == messages.count - 1 && m.dir == "out"))
+        }
+        return out
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 3) {
-                    ForEach(Array(messages.indices), id: \.self) { idx in
-                        let m = messages[idx]
-                        if idx == 0 || !Calendar.current.isDate(messages[idx - 1].date, inSameDayAs: m.date) {
-                            Text(DateFmt.dayHeader(m.date))
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(.secondary)
-                                .padding(.top, 12)
-                                .padding(.bottom, 4)
-                        }
-                        BubbleRow(sms: m, onDelete: { pendingDelete = m })
-                        if idx == messages.count - 1 && m.dir == "out" {
-                            Text(outStatus(m))
-                                .font(.system(size: 11))
-                                .foregroundColor(m.status == "failed" ? Color.red : Color.secondary)
-                                .frame(maxWidth: .infinity, alignment: .trailing)
-                                .padding(.trailing, 8)
-                                .padding(.top, 2)
-                        }
+            List {
+                ForEach(rows) { item in
+                    if let header = item.header {
+                        Text(header)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.top, 8)
+                            .padding(.bottom, 2)
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
                     }
-                    Color.clear.frame(height: 1).id("bottom")
+                    BubbleRow(sms: item.sms, onDelete: { pendingDelete = item.sms })
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 1.5, leading: 12, bottom: 1.5, trailing: 12))
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                model.deleteSMS(item.sms.id)
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    if item.isLastOut {
+                        Text(outStatus(item.sms))
+                            .font(.system(size: 11))
+                            .foregroundColor(item.sms.status == "failed" ? Color.red : Color.secondary)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .padding(.trailing, 8)
+                            .padding(.top, 2)
+                            .listRowSeparator(.hidden)
+                            .listRowBackground(Color.clear)
+                            .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
+                    }
                 }
-                .padding(.horizontal, 12)
-                .padding(.top, 4)
-                .padding(.bottom, 8)
+                Color.clear
+                    .frame(height: 1)
+                    .id("bottom")
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
             .background(Color(uiColor: .systemBackground))
             .onAppear {
                 if !initialDraft.isEmpty && draft.isEmpty {
@@ -325,6 +379,13 @@ struct ConversationView: View {
             }
         }
     }
+}
+
+private struct MessageRowItem: Identifiable {
+    let id: String
+    let sms: SMS
+    let header: String?
+    let isLastOut: Bool
 }
 
 struct BubbleRow: View {

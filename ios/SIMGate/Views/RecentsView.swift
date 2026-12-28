@@ -24,6 +24,13 @@ struct RecentsView: View {
                                 HistoryRow(entry: entry, contactName: model.contactName(for: entry.number))
                             }
                             .buttonStyle(.plain)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    model.deleteHistory(entry.id)
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
                         }
                     }
                     .listStyle(.plain)
