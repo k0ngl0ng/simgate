@@ -137,3 +137,14 @@
 - 唯一问题：`tap #1` 行约每 2 秒重复一次——`takeMicStats()` 每 2 s 清零 `tapCallbacks`，`firstTap` 判断 `tapCallbacks == 1` 会反复成立，刷掉 200 条日志配额。改用独立标志 `tapFormatLogged`（`startEngine` 重置），每引擎只打一次。
 - 版本：iOS `MARKETING_VERSION=0.9.6`（设备端仍 0.9.1 无改动）；提交 `eb0e827`，Actions run 45 success；产物 `SIMGate-0.9.6-build45.ipa`（1,455,295 B，md5 `c567dee60a05ef0633811282ad82a546`，`DTSDKName=iphoneos27.1`、`0.9.6/45`），Release `v0.9.6` 已上传。
 - 备注：16:02:40.542 `recover engine: engine stopped while streaming (out=[Speaker] in=[])` 紧接 41.307 `downlink finished err=eof`、41.358 `stop`——是通话结束（对方挂断或设备侧结束）时 iOS 拆掉音频，`eof` 由设备关流触发，不是音频故障。
+
+## 15. v0.9.7（build 47，仅 iOS）：接听闪现/音频重启修复 + 下行抖动缓冲 + 上抗混叠 FIR
+
+- 现象（2026-12-28 16:08，call 162，build 43/45，前台来电应用内接听）：① 接通瞬间来电画面闪一下；日志 `ensureAudio 44.025 → start gen=1 44.112 → engine started 44.778 → stop 45.049 → ensureAudio 46.298 → start gen=3 46.329`：音频启动后约 0.9 s 被停掉，1.2 s 后重启。② 16:10 call 163 录音 `通话录音-20261228-161101.wav`（17 s）第 10–15 s 出现一系列“咔/咯哒”脉冲（主频 2–4 kHz、衰减 ~8 ms），而该时段设备下行原始 PCM `peak` 仅 35–228（远端几乎静音），即脉冲来自本机麦克风/听筒侧；脉冲时间对齐 40 ms 网格（下行分片节奏），间隔约 200 ms。③ 对端也反馈有杂音（用户上传录音自听确认）。
+- 根因：① 应用内 `answer()` 本地把通话置 active 并启动音频，但紧接着的 `/status` 轮询或 SSE `call.update` 快照仍带旧的 `ringing`，`applyCalls` 把焦点翻回来电态：`ringingCallID` 重新置位、来电界面重显、`stopAudio()` 拆掉 gen=1。② 下行每个 40 ms 分片一到达就 `scheduleBuffer`，`pending` 长期只有 320–640 帧（40–80 ms），设备/Wi-Fi 抖动即播放器断粮，听筒爆音（也经声学泄漏被麦克风录进“本机”轨）。③ 上行盒式 6 点平均阻带太浅，48 kHz 下 4–8 kHz 话音分量折叠回基带。
+- 修复：
+  - `AppModel`：新增 `answeredAt: [String: Date]`；`answer()` 记录时间，`applyCalls()` 在 12 s 宽限内把该通话的 `ringing` 视为 `active`（设备报 active 后自然清除；通话结束/拒接/失败/未配对时清理）。
+  - `CallAudio` 下行：新增 `dlReady` 队列、`dlPrebuffering`、`dlFirstInAt`、`dlJitterFrames=1600`（200 ms）；首播前攒够 200 ms 或等待 0.45 s 后成批 schedule，此后按 `pending < 1600` 补发，保持 ~200–245 ms 在播缓冲；`dl` 日志加 `q=`，新增 `downlink prebuffer done: …`。
+  - `CallAudio` 上行：`lowpassTaps(rate:)` 设计 Hamming 窗 sinc FIR（159 抽头 @48 kHz，通带至 ~3 kHz 平坦、3.5 kHz -3.4 dB、4 kHz -50 dB，≤9.6 kHz 输入直通）+ 分数线性插值到 8 kHz；状态 `firHist/firTaps/firRate/rsTail/rsPos` 跨缓冲保留并随引擎重建清零。Python 仿真：48k/44.1k/16k 输入 1 s 正弦均输出 8000 点左右，440 Hz 无断点，5 kHz 输入经滤波器衰减至 ~-50 dB。
+- 版本：iOS `MARKETING_VERSION=0.9.7`（设备端仍 0.9.1 无改动）；提交 `efaa890`，Actions run 47 首次排队约 10 分钟无机器，取消后 rerun（attempt 2）成功；产物 `SIMGate-0.9.7-build47.ipa`（1,460,143 B，md5 `133753b67b0b9adf749db84955234f7e`，`DTSDKName=iphoneos27.1`、`0.9.7/47`），Release `v0.9.7` 已上传。
+- 待验证：安装 build 47 后复测：① 应用内接听不再闪回来电画面、日志只出现一次 `start`（无中途 `stop`）；② 通话中听筒/对端是否仍有“咔哒”声；录制一段包含安静期的录音，观察 10–15 s 类脉冲是否消失；③ 若仍有杂音，请说明是“自己听筒听到”还是“对方听到”，以及大致像什么声音。
