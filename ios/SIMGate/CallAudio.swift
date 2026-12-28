@@ -105,10 +105,12 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     /// starves the player and the receiver pops (audible clicks in the
     /// earpiece, also leaking into the mic). Hold ~200 ms before the first
     /// schedule, then keep that much queued ahead of playout.
-    private var dlReady: [AVAudioPCMBuffer] = []
+    private var dlQueue: [Float] = []
     private var dlPrebuffering = true
     private var dlFirstInAt: Date?
-    private let dlJitterFrames = 1600          // 200 ms @ 8 kHz
+    private let dlJitterFrames = 1600          // 200 ms @ 8 kHz kept ahead of playout
+    private let dlMaxFrames = 2400             // 300 ms ceiling; excess shed gradually
+    private var dlDropped = 0                  // frames discarded to keep latency bounded
 
     // Audio v2 (encrypted frames, see AudioFrame.swift). Keys are derived per
     // call from the bearer token; txPrefix is random per session.
@@ -293,6 +295,58 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     nonisolated private func noteAsync(_ text: String) {
         Task { @MainActor in
             self.note(text)
+        }
+    }
+
+    /// Plain-text dump of the diagnostic log with an app/device header, used
+    /// by 设置 → 通话音频 → 导出日志 / 保存日志.
+    @MainActor
+    func logText() -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        let info = Bundle.main.infoDictionary
+        let ver = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        let dev = UIDevice.current
+        let clock = DateFormatter()
+        clock.dateFormat = "HH:mm:ss.SSS"
+        var lines: [String] = []
+        lines.append("SIMGate iOS \(ver) (\(build)) · \(dev.model) · iOS \(dev.systemVersion)")
+        lines.append("导出时间 \(f.string(from: Date())) · \(log.count) 条")
+        lines.append("")
+        for e in log {
+            lines.append("\(clock.string(from: e.time)) \(e.text)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Overwrites a temp .txt for the share sheet.
+    @MainActor
+    func writeShareLog() -> URL? {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("SIMGate-音频日志.txt")
+        do {
+            try logText().data(using: .utf8)?.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
+        }
+    }
+
+    /// Saves a timestamped copy under Documents/Logs (Files → 我的 iPhone → SIMGate → Logs).
+    @MainActor
+    func saveLogToDocuments() -> URL? {
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        let dir = docs.appendingPathComponent("Logs", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd-HHmmss"
+        let url = dir.appendingPathComponent("simgate-audio-\(f.string(from: Date())).txt")
+        do {
+            try logText().data(using: .utf8)?.write(to: url, options: .atomic)
+            return url
+        } catch {
+            return nil
         }
     }
 
@@ -579,10 +633,11 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         downLock.lock()
         carry.removeAll(keepingCapacity: false)
         encBuf.removeAll(keepingCapacity: false)
-        dlReady.removeAll(keepingCapacity: false)
+        dlQueue.removeAll(keepingCapacity: false)
         dlPrebuffering = true
         dlFirstInAt = nil
         pendingDownFrames = 0
+        dlDropped = 0
         dlBytes = 0
         dlChunks = 0
         dlPeak = 0
@@ -608,6 +663,12 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         engine?.stop()
         engine = nil
         player = nil
+        downLock.lock()
+        dlQueue.removeAll(keepingCapacity: false)
+        pendingDownFrames = 0
+        dlPrebuffering = true
+        dlFirstInAt = nil
+        downLock.unlock()
         micLock.lock()
         firHist.removeAll(keepingCapacity: false)
         firTaps.removeAll(keepingCapacity: false)
@@ -1375,10 +1436,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         var statLine: String?
         downLock.lock()
         carry.append(data)
-        var queuedNow = 0
-        for b in dlReady { queuedNow += Int(b.frameLength) }
-        if pendingDownFrames + queuedNow > 12000 {   // > 1.5 s backlog: drop stale audio
+        if pendingDownFrames + dlQueue.count > 12000 {   // > 1.5 s backlog: drop stale audio
             carry.removeAll(keepingCapacity: true)
+            dlQueue.removeAll(keepingCapacity: true)
             downLock.unlock()
             return
         }
@@ -1402,7 +1462,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             case .record: cat = "rec"
             default: cat = s.category.rawValue
             }
-            statLine = "dl \(dlBytes)B/\(dlChunks)ch pending=\(pendingDownFrames)f q=\(queuedNow)f peak=\(dlPeak) gain=\(String(format: "%.1f", dlGain)) eng=\(eng) play=\(ply) sr=\(Int(s.sampleRate)) route=\(route) cat=\(cat)"
+            statLine = "dl \(dlBytes)B/\(dlChunks)ch pending=\(pendingDownFrames)f q=\(dlQueue.count)f drop=\(dlDropped)f peak=\(dlPeak) gain=\(String(format: "%.1f", dlGain)) eng=\(eng) play=\(ply) sr=\(Int(s.sampleRate)) route=\(route) cat=\(cat)"
             dlStatAt = now
             dlPeak = 0
         }
@@ -1425,10 +1485,6 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         if let statLine { noteAsync(statLine) }
 
         guard let player else { return }
-        guard let buf = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(frames)),
-              let channels = buf.floatChannelData else { return }
-        buf.frameLength = AVAudioFrameCount(frames)
-        let dst = channels[0]
         var chunkPeak: Int32 = 0
         var sumSq: Float = 0
         chunk.withUnsafeBytes { raw in
@@ -1457,43 +1513,60 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         let gain = dlGain
         if chunkPeak > 0 && chunkPeak > dlPeak { dlPeak = chunkPeak }
         downLock.unlock()
+        var processed = [Float](repeating: 0, count: frames)
         chunk.withUnsafeBytes { raw in
             for i in 0..<frames {
                 let lo = UInt16(raw[i * 2])
                 let hi = UInt16(raw[i * 2 + 1])
                 let v = Int16(bitPattern: lo | (hi << 8))
                 let x = Float(v) / 32768.0 * gain * 1.1
-                dst[i] = tanhf(x)
+                processed[i] = tanhf(x)
             }
         }
 
-        // Jitter buffer: queue the chunk, release once ~200 ms is buffered
-        // (or after 0.45 s of waiting so a slow stream still starts), and
-        // afterwards keep pending + queued near the target so playout never
-        // starves on chunk arrival jitter.
-        var toSchedule: [AVAudioPCMBuffer] = []
+        // Jitter buffer: hold ~200 ms before the first schedule (or 0.45 s of
+        // waiting so a slow stream still starts), then keep that much queued
+        // ahead of playout. If a network stall is followed by a burst flush
+        // from the device, the backlog must not stay ~1 s for the rest of the
+        // call: shed at most 10 ms per chunk arrival until total latency is
+        // back under dlMaxFrames.
+        var toSchedule: [[Float]] = []
         downLock.lock()
-        dlReady.append(buf)
+        dlQueue.append(contentsOf: processed)
         if dlPrebuffering {
-            var queued = 0
-            for b in dlReady { queued += Int(b.frameLength) }
             let waited = dlFirstInAt.map { Date().timeIntervalSince($0) } ?? 0
-            if queued >= dlJitterFrames || waited >= 0.45 {
+            if dlQueue.count >= dlJitterFrames || waited >= 0.45 {
                 dlPrebuffering = false
-                noteAsync("downlink prebuffer done: \(queued)f buffered after \(String(format: "%.0f", waited * 1000))ms")
+                noteAsync("downlink prebuffer done: \(dlQueue.count)f buffered after \(String(format: "%.0f", waited * 1000))ms")
             }
         }
         if !dlPrebuffering {
-            while pendingDownFrames < dlJitterFrames, !dlReady.isEmpty {
-                let b = dlReady.removeFirst()
-                pendingDownFrames += Int(b.frameLength)
-                toSchedule.append(b)
+            let total = pendingDownFrames + dlQueue.count
+            if total > dlMaxFrames {
+                let drop = min(total - dlMaxFrames, 80, dlQueue.count)
+                if drop > 0 {
+                    dlQueue.removeFirst(drop)
+                    dlDropped += drop
+                }
+            }
+            while pendingDownFrames < dlJitterFrames, !dlQueue.isEmpty {
+                let n = min(dlQueue.count, 320)
+                let slice = Array(dlQueue.prefix(n))
+                dlQueue.removeFirst(n)
+                pendingDownFrames += n
+                toSchedule.append(slice)
             }
         }
         downLock.unlock()
-        for b in toSchedule {
-            let n = Int(b.frameLength)
-            player.scheduleBuffer(b, at: nil, options: [], completionCallbackType: .dataConsumed) { [weak self] _ in
+        for slice in toSchedule {
+            let n = slice.count
+            guard let buf = AVAudioPCMBuffer(pcmFormat: playFormat, frameCapacity: AVAudioFrameCount(n)),
+                  let channels = buf.floatChannelData else { continue }
+            buf.frameLength = AVAudioFrameCount(n)
+            slice.withUnsafeBufferPointer { src in
+                channels[0].update(from: src.baseAddress!, count: n)
+            }
+            player.scheduleBuffer(buf, at: nil, options: [], completionCallbackType: .dataConsumed) { [weak self] _ in
                 guard let self else { return }
                 self.downLock.lock()
                 self.pendingDownFrames = max(0, self.pendingDownFrames - n)

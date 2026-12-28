@@ -432,6 +432,8 @@ struct IconPickerView: View {
 struct AudioDiagnosticsView: View {
     @EnvironmentObject var model: AppModel
     @State private var recordings: [URL] = []
+    @State private var exportURL: URL?
+    @State private var savedLogName: String?
 
     var body: some View {
         List {
@@ -500,11 +502,24 @@ struct AudioDiagnosticsView: View {
                         .foregroundColor(.secondary)
                 } else {
                     Button {
-                        UIPasteboard.general.string = model.callAudio.log
-                            .map { "\(Self.clock.string(from: $0.time)) \($0.text)" }
-                            .joined(separator: "\n")
+                        UIPasteboard.general.string = model.callAudio.logText()
                     } label: {
                         Label("复制全部日志（\(model.callAudio.log.count) 条）", systemImage: "doc.on.doc")
+                    }
+                    if let exportURL {
+                        ShareLink(item: exportURL) {
+                            Label("导出日志（分享 / 存到「文件」）", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    Button {
+                        savedLogName = model.callAudio.saveLogToDocuments()?.lastPathComponent
+                    } label: {
+                        Label("保存日志到「文件」App", systemImage: "folder")
+                    }
+                    if let savedLogName {
+                        Text("已保存：我的 iPhone → SIMGate → Logs/\(savedLogName)")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
                     ForEach(model.callAudio.log) { e in
                         Text("\(Self.clock.string(from: e.time)) \(e.text)")
@@ -514,7 +529,7 @@ struct AudioDiagnosticsView: View {
                     }
                 }
             } header: {
-                Text("音频日志（最近 \(model.callAudio.log.count) 条，复现后点上方复制）")
+                Text("音频日志（最近 \(model.callAudio.log.count) 条，复现后可导出或复制）")
             }
 
             Section {
@@ -527,13 +542,21 @@ struct AudioDiagnosticsView: View {
         .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
         .navigationTitle("通话音频")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { reloadRecordings() }
+        .onAppear {
+            reloadRecordings()
+            refreshExport()
+        }
         .onChange(of: model.callAudio.isRecording) { _ in reloadRecordings() }
         .onChange(of: model.callAudio.lastRecordingURL) { _ in reloadRecordings() }
+        .onChange(of: model.callAudio.log.count) { _ in refreshExport() }
     }
 
     private func reloadRecordings() {
         recordings = model.callAudio.recordingFiles()
+    }
+
+    private func refreshExport() {
+        exportURL = model.callAudio.writeShareLog()
     }
 
     private static func durationText(_ url: URL) -> String {
