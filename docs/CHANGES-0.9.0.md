@@ -53,6 +53,7 @@
 - [x] `node _dev/audio_v2_test.mjs` 通过（Go KAT + JS/Node 互通）
 - [x] GitHub Actions run 32 构建成功（iOS 编译通过）
 - [x] 旧机升级 0.9.0，`/api/v1/info` 出现 `audio_enc:true`
-- [ ] 旧机实测：build 32 通话（加密音频双向、回铃音、录音）；Web 控制台通话（audio_v2.js）
-- [ ] 旧机实测：`/api/v1/diag` 的 `audio[0].enc=true` 且 `out_frames/in_frames` 递增、`dropped=0`
+- [x] 旧机实测（2026-12-28，iPhone 17e + build 32）：双向通话正常（加密音频）
+- [x] 旧机 `/api/v1/diag`（call 142，iPhone17e）：`enc=true`、`out_frames=756 / out_bytes=507276`、`in_frames=240 / in_bytes=307200`、`dropped=0`；日志 `audio/out … enc=v2`、`audio/in … first POST enc="v2"`
+- [ ] Web 控制台通话（audio_v2.js）未单独实测（KAT 与 `node _dev/audio_v2_test.mjs` 互通已通过）
 - [ ] 回滚：`sh /tmp/install-e5.sh --rollback`（或 `/root/simgated.prev-b21d9c95…`）
