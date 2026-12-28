@@ -427,6 +427,7 @@ struct IconPickerView: View {
 
 struct AudioDiagnosticsView: View {
     @EnvironmentObject var model: AppModel
+    @State private var recordings: [URL] = []
 
     var body: some View {
         List {
@@ -459,6 +460,35 @@ struct AudioDiagnosticsView: View {
                 }
             }
 
+            Section("录音文件（保存在 文件 App → 我的 iPhone → SIMGate → Recordings）") {
+                if recordings.isEmpty {
+                    Text("暂无录音")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(recordings, id: \.self) { url in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(url.lastPathComponent)
+                                    .font(.footnote)
+                                    .lineLimit(1)
+                                Text(Self.durationText(url))
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            ShareLink(item: url) {
+                                Image(systemName: "square.and.arrow.up")
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        for i in offsets { model.callAudio.deleteRecording(recordings[i]) }
+                        reloadRecordings()
+                    }
+                }
+            }
+
             Section("音频日志（最近 40 条，复现后在此截图）") {
                 if model.callAudio.log.isEmpty {
                     Text("暂无记录")
@@ -475,13 +505,26 @@ struct AudioDiagnosticsView: View {
             }
 
             Section {
-                Text("通话时 App 通过 /api/v1/audio/out 拉取对方声音，并把麦克风声音按 80 ms 一包 POST 到 /api/v1/audio/in。设备端没有可用音频通路时接口返回 501，此时只能控制通话、听不到声音。")
+                Text("通话时 App 通过 /api/v1/audio/out 拉取对方声音，并把麦克风声音按 80 ms 一包 POST 到 /api/v1/audio/in。设备端没有可用音频通路时接口返回 501，此时只能控制通话、听不到声音。通话录音把对方下行与本机麦克风混合写入 8 kHz 单声道 WAV。")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
         }
         .navigationTitle("通话音频")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { reloadRecordings() }
+        .onChange(of: model.callAudio.isRecording) { _ in reloadRecordings() }
+        .onChange(of: model.callAudio.lastRecordingURL) { _ in reloadRecordings() }
+    }
+
+    private func reloadRecordings() {
+        recordings = model.callAudio.recordingFiles()
+    }
+
+    private static func durationText(_ url: URL) -> String {
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let secs = max(0, (size - 44)) / 16000
+        return String(format: "%ld:%02ld · %.1f KB", secs / 60, secs % 60, Double(size) / 1024.0)
     }
 
     private func row(_ title: String, _ value: String) -> some View {

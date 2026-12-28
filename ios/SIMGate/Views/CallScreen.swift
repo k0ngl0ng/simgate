@@ -191,7 +191,7 @@ struct CallScreen: View {
                             Circle()
                                 .fill(Color.red)
                                 .frame(width: 8, height: 8)
-                            Text("正在录音 \(DateFmt.clock(model.callAudio.recordingSeconds)) · 仅录制对方声音")
+                            Text("正在录音 \(DateFmt.clock(model.callAudio.recordingSeconds)) · 双方声音")
                                 .font(.system(size: 12))
                                 .foregroundColor(.white.opacity(0.75))
                         }

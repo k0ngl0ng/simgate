@@ -42,8 +42,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     /// Ring buffer of the last ~80 audio setup/stream events, shown in
     /// Settings → 通话音频 so a failed call can be diagnosed on-device.
     @Published private(set) var log: [AudioLogEntry] = []
-    // Call recording: downlink PCM (the remote party) written to a WAV file
-    // under Documents/Recordings, exportable via the share sheet.
+    // Call recording: downlink PCM (remote party) mixed with the local mic
+    // (uplink) into an 8 kHz mono WAV under Documents/Recordings; visible in
+    // the Files app and exportable via the share sheet.
     @Published var isRecording = false
     @Published var recordingSeconds = 0
     @Published var lastRecordingURL: URL?
@@ -52,6 +53,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private var recHandle: FileHandle?
     private var recURL: URL?
     private var recBytes = 0
+    private var recMic: [Int16] = []   // local mic samples waiting to be mixed
     private var recTimer: Timer?
     private(set) var lastHTTPStatus = 0
     private static let logLimit = 80
@@ -541,15 +543,41 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         return d
     }
 
+    static func recordingsDirectory() -> URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Recordings", isDirectory: true)
+    }
+
+    @MainActor
+    func recordingFiles() -> [URL] {
+        guard let dir = Self.recordingsDirectory() else { return [] }
+        let urls = (try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles])) ?? []
+        return urls.filter { $0.pathExtension.lowercased() == "wav" }
+            .sorted { a, b in
+                let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey])
+                    .contentModificationDate) ?? .distantPast
+                let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey])
+                    .contentModificationDate) ?? .distantPast
+                return da > db
+            }
+    }
+
+    @MainActor
+    func deleteRecording(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+        if lastRecordingURL == url { lastRecordingURL = nil }
+    }
+
     @MainActor
     func startRecording() {
         guard !isRecording else { return }
         let fm = FileManager.default
-        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+        guard let dir = Self.recordingsDirectory() else {
             recordingError = "无法访问本机存储"
             return
         }
-        let dir = docs.appendingPathComponent("Recordings", isDirectory: true)
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let f = DateFormatter()
@@ -563,6 +591,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             recHandle = h
             recURL = url
             recBytes = 0
+            recMic.removeAll(keepingCapacity: true)
             recLock.unlock()
             lastRecordingURL = nil
             recordingSeconds = 0
@@ -594,6 +623,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         recHandle = nil
         recURL = nil
         recBytes = 0
+        recMic.removeAll(keepingCapacity: true)
         recLock.unlock()
         guard let h else {
             isRecording = false
@@ -620,17 +650,44 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         if isRecording { stopRecording() } else { startRecording() }
     }
 
-    /// Called on the downlink queue with raw 8 kHz S16LE bytes.
+    /// Called on the downlink queue with raw 8 kHz S16LE bytes. Mixes the
+    /// local mic samples (collected on the input tap) so the WAV holds both
+    /// sides of the call.
     private func appendRecording(_ data: Data) {
         guard !data.isEmpty else { return }
         recLock.lock()
-        if let h = recHandle {
-            do {
-                try h.write(contentsOf: data)
-                recBytes += data.count
-            } catch {
-                recHandle = nil
+        guard let h = recHandle else {
+            recLock.unlock()
+            return
+        }
+        let frames = data.count / 2
+        guard frames > 0 else {
+            recLock.unlock()
+            return
+        }
+        var mixed = [Int16](repeating: 0, count: frames)
+        data.withUnsafeBytes { raw in
+            for i in 0..<frames {
+                let b0 = UInt16(raw[i * 2])
+                let b1 = UInt16(raw[i * 2 + 1])
+                let remote = Int32(Int16(bitPattern: b0 | (b1 << 8)))
+                let local: Int32 = i < recMic.count ? Int32(recMic[i]) : 0
+                // 0.75 sum keeps both sides audible without hard clipping
+                // when they overlap.
+                mixed[i] = Int16(clamping: (remote + local) * 3 / 4)
             }
+        }
+        if recMic.count >= frames {
+            recMic.removeFirst(frames)
+        } else {
+            recMic.removeAll(keepingCapacity: true)
+        }
+        let out = mixed.withUnsafeBufferPointer { Data(buffer: $0) }
+        do {
+            try h.write(contentsOf: out)
+            recBytes += out.count
+        } catch {
+            recHandle = nil
         }
         recLock.unlock()
     }
@@ -858,6 +915,16 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             let v = abs(Int32(ptr[i]))
             if v > peak { peak = v }
         }
+        // Feed the local side of an active call recording. Captured even while
+        // muted: the recording is local and should still hold what was said.
+        recLock.lock()
+        if recHandle != nil {
+            recMic.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
+            if recMic.count > 24000 {          // cap at 3 s
+                recMic.removeFirst(recMic.count - 24000)
+            }
+        }
+        recLock.unlock()
         micLock.lock()
         if mutedFlag {
             // Muted: discard captured frames; the uplink loop sends paced
