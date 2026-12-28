@@ -92,7 +92,7 @@ simgated -listen :8080 -modem at -at /dev/ttyUSB2 -audio-in hw:0,0 -audio-out hw
 - 语音：`AVAudioEngine` + `.voiceChat`（回声消除），麦克风 8 kHz Int16 上行、下行转 Float 实时播放，自动在通话 `active` 后建立并重试；
 - 证书：App 自动从 `http://<设备>:8080/ca.crt` 下载设备本地 CA 并在 `URLSession` 内固定，**无需在 iPhone 安装信任描述文件**；
 - 后台：`UIBackgroundModes: audio + voip` + 静音循环保活，锁屏/后台也能收到 `call.update`；CallKit 系统全屏来电（失败/超时自动回退应用内铃声 + 重复通知，彻底杀进程后不行，无 Push 服务器）；新短信/未接来电用本地通知，未读计入 App 图标角标；静音模式下只振动不响铃；
-- 安装：有 Mac 直接用 Xcode 跑（免费 Apple ID 7 天签名）；没有 Mac 用 GitHub Actions（`.github/workflows/ios.yml`，已实测在 `macos-15-intel` 构建成功，约 2 分钟）产出未签名 IPA，再用 Windows 上的 Sideloadly 侧载。仓库：<https://github.com/k0ngl0ng/simgate>，详见 [`ios/README.md`](ios/README.md)。
+- 安装：有 Mac 直接用 Xcode 跑（免费 Apple ID 7 天签名）；没有 Mac 用 GitHub Actions（`.github/workflows/ios.yml`，在 `xcode-27` 运行器用 Xcode 27.1 / iOS 27.1 SDK 构建，约 3 分钟；产物 `DTSDKName=iphoneos27.1`，iPhone Duo 内屏全屏显示）产出未签名 IPA，再用 Windows 上的 Sideloadly 侧载。仓库：<https://github.com/k0ngl0ng/simgate>，详见 [`ios/README.md`](ios/README.md)。
 
 ### 长行 60 / E5 厂商固件（`-modem e5`）
 

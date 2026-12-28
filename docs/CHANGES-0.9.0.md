@@ -77,3 +77,18 @@
 - iOS：
   - `APIClient.sendSMS/dial` 透传 `request_id`，识别 `202 pending`；`AppModel` 为每个发送意图/拨号意图生成 UUID，失败后在 TTL（短信 5 分钟、拨号 2 分钟）内重试沿用同 ID，成功清除；旧设备忽略该字段不受影响。
 - 版本：设备端与 iOS 升至 `0.9.1`；设备端二进制需重装（`install-e5.sh`）。
+
+## 10. v0.9.2（build 37，仅 iOS）：iPhone Duo 适配
+
+- 背景：此前 CI 用 `macos-15-intel`（Xcode 16.4 / iOS 18.5 SDK），按 Apple 文档 iOS 26 及更早 SDK 构建的 App 在 Duo 内屏只会按手机比例居中显示、四周留白，合上外屏内容也会偏在状态栏/相机一侧。
+- 构建：`.github/workflows/ios.yml` 改用 `runs-on: xcode-27`（macOS 27 arm64），按顺序探测 `/Applications/Xcode_27.1.app` 并写入 `GITHUB_ENV.DEVELOPER_DIR`；构建后校验 `DTSDKName` 必须为 `iphoneos27*`，否则失败。本次 run 37 日志校验通过，产物 `DTSDKName=iphoneos27.1`、`DTPlatformVersion=27.1`。
+- `Info.plist`：支持 `Portrait` + `LandscapeLeft/Right`。
+- 布局自适应：
+  - 新增 `View.readableColumn(_:)`（`Utilities.swift`）：宽窗口居中限宽、紧凑屏不生效。
+  - 最近通话/会话列表/联系人 640 pt；会话详情 680 pt（输入栏同宽）；设置 700 pt；声音选择/通话音频 680 pt；配对页 480 pt；通话页 520 pt。
+  - `KeypadView` 重写为 `GeometryReader` 驱动：竖屏按可用高度算键径（44–72 pt），横屏两栏（左侧键盘 + 右侧拨打键），服务徽标/号码显示/拨打键随高度收缩。
+  - `CallScreen`：可用高度 < 520 pt 时内容放进 `ScrollView`，避免合上外屏横放时挂断键被裁切。
+  - `MainTabView`：iOS 18+ `.tabViewStyle(.sidebarAdaptable)`，宽屏自动变侧边栏。
+- 版本：iOS `MARKETING_VERSION` 0.9.2（设备端仍 0.9.1，无改动）；产物 `SIMGate-0.9.2-build37.ipa`（1,448,160 B，md5 `e049214c642720e5125faff62430d255`）。
+- 验证：Actions run 37 构建 success（xcode-27）；IPA Info.plist 校验 `CFBundleShortVersionString=0.9.2`、`CFBundleVersion=37`、`DTSDKName=iphoneos27.1`、方向数组含横屏。
+- 待实机：Duo 内屏全屏/侧边栏、合上外屏与横放（拨号键盘、通话页）、分屏/帐篷姿态；普通 iPhone 回归（外屏布局不应变化）。
