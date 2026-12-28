@@ -3,30 +3,21 @@
 
 const $ = (id) => document.getElementById(id);
 const TOKEN_KEY = 'simgate.token';
+const SEEN_KEY = 'simgate.seen';
 const S = {
   token: localStorage.getItem(TOKEN_KEY) || '',
-  info: null, status: null, sms: [], calls: [], clients: [],
-  dial: '', es: null, tab: 'status', callTimer: null,
+  info: null, features: {}, status: null, sms: [], calls: [], clients: [],
+  dial: '', tab: 'status', callTimer: null, timers: [],
+  dtmfCall: null, reconnecting: false,
 };
 
 /* ---------------------------------------------------------------- utils */
-async function api(path, opts = {}) {
-  const headers = Object.assign({}, opts.headers || {});
-  if (S.token) headers['Authorization'] = 'Bearer ' + S.token;
-  if (opts.body && typeof opts.body === 'string') headers['Content-Type'] = 'application/json';
-  const res = await fetch(path, Object.assign({}, opts, { headers }));
-  if (res.status === 401) { logoutLocal(); throw new Error('未配对'); }
-  const ct = res.headers.get('content-type') || '';
-  let data = null;
-  if (ct.includes('application/json')) data = await res.json();
-  if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
-  return data;
-}
-function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function toast(msg, ms = 2200) {
-  const t = $('toast'); t.textContent = msg; t.classList.remove('hidden');
+  const t = $('toast'); if (!t) return;
+  t.textContent = msg; t.classList.remove('hidden');
   clearTimeout(t._h); t._h = setTimeout(() => t.classList.add('hidden'), ms);
 }
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function fmtTime(ts) {
   if (!ts) return '';
   const d = new Date(ts); if (isNaN(d)) return '';
@@ -39,15 +30,90 @@ function fmtDur(sec) {
   sec = Math.max(0, Math.floor(sec));
   return String(Math.floor(sec / 60)).padStart(2, '0') + ':' + String(sec % 60).padStart(2, '0');
 }
+function tsOf(m) { const t = m && m.ts ? new Date(m.ts).getTime() : 0; return isNaN(t) ? 0 : t; }
+function isNetworkError(e) { return !!(e && (e.name === 'TypeError' || /网络不可用|Failed to fetch|NetworkError|Load failed/i.test(e.message || ''))); }
+
+/* ---------------------------------------------------------------- connection state */
+const NET = { online: true, auto: true, retryAt: 0, tick: null };
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (S.token) headers['Authorization'] = 'Bearer ' + S.token;
+  if (opts.body && typeof opts.body === 'string') headers['Content-Type'] = 'application/json';
+  let res;
+  try {
+    res = await fetch(path, Object.assign({}, opts, { headers }));
+  } catch (e) {
+    netFail();
+    throw new Error('网络不可用');
+  }
+  if (res.status === 401) { logoutLocal(); throw new Error('未配对'); }
+  const ct = res.headers.get('content-type') || '';
+  let data = null;
+  if (ct.includes('application/json')) data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const err = new Error((data && data.error) || ('HTTP ' + res.status));
+    if (data && data.code) err.code = data.code;
+    throw err;
+  }
+  if (S.token) netOk();
+  return data;
+}
+
+function renderNet() {
+  const b = $('net-banner'); if (!b) return;
+  if (NET.online) { b.classList.add('hidden'); return; }
+  b.classList.remove('hidden');
+  let t;
+  if (!NET.auto) t = '自动连接已暂停';
+  else {
+    const s = Math.max(0, Math.ceil((NET.retryAt - Date.now()) / 1000));
+    t = '连接已断开 · ' + s + ' 秒后自动重连';
+  }
+  $('net-text').textContent = t;
+  $('net-pause').textContent = NET.auto ? '暂停' : '恢复';
+}
+function netFail() {
+  if (!S.token) return;
+  NET.online = false;
+  if (NET.auto && !NET.retryAt) NET.retryAt = Date.now() + 3000;
+  renderNet();
+  if (NET.auto) startNetTick();
+}
+function netOk() {
+  if (NET.online && !NET.tick) return;
+  NET.online = true; NET.retryAt = 0;
+  stopNetTick();
+  renderNet();
+}
+function startNetTick() {
+  if (NET.tick) return;
+  NET.tick = setInterval(() => {
+    if (NET.online) { stopNetTick(); return; }
+    if (NET.auto && Date.now() >= NET.retryAt) {
+      NET.retryAt = Date.now() + 3000;
+      reconnect();
+    }
+    renderNet();
+  }, 1000);
+}
+function stopNetTick() { if (NET.tick) { clearInterval(NET.tick); NET.tick = null; } }
+function reconnect() {
+  if (S.reconnecting || !S.token) return;
+  S.reconnecting = true;
+  Promise.all([refreshStatus(), refreshSMS(), refreshClients()]).finally(() => { S.reconnecting = false; });
+}
 
 /* ---------------------------------------------------------------- boot */
 async function boot() {
   bindUI();
   try { S.info = await api('api/v1/info'); } catch (e) { toast('无法连接设备: ' + e.message, 4000); }
+  S.features = (S.info && S.info.features) || {};
   // 双向语音需要后端提供 PCM，且页面是安全上下文（HTTPS/localhost），
   // 否则 iOS Safari 不提供 getUserMedia。纯 HTTP 时给出 HTTPS 引导。
   A.available = !!(S.info && S.info.audio) && !!window.isSecureContext && !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
   updateAudioHint();
+  updateRingHint();
   if (!S.token) return showPair();
   try {
     await enterMain();
@@ -59,16 +125,29 @@ async function boot() {
 function showPair() {
   $('pair-screen').classList.remove('hidden');
   $('main').classList.add('hidden');
+  clearTimers();
   if (S.es) { S.es.close(); S.es = null; }
+  stopNetTick();
+}
+
+function clearTimers() {
+  S.timers.forEach(t => clearInterval(t));
+  S.timers = [];
+  stopCallTimer();
+}
+function stopCallTimer() {
+  if (S.callTimer) { clearInterval(S.callTimer); S.callTimer = null; }
 }
 
 async function enterMain() {
   $('pair-screen').classList.add('hidden');
   $('main').classList.remove('hidden');
+  clearTimers();
+  NET.online = true; NET.retryAt = 0; renderNet();
   await refreshAll();
   connectEvents();
-  setInterval(() => { if (!document.hidden && S.token) refreshStatus(); }, 5000);
-  setInterval(() => { if (!document.hidden && S.token && !S.es) refreshSMS(); }, 12000);
+  S.timers.push(setInterval(() => { if (!document.hidden && S.token && NET.online) refreshStatus(); }, 5000));
+  S.timers.push(setInterval(() => { if (!document.hidden && S.token && NET.online) refreshSMS(); }, 15000));
 }
 
 async function refreshAll() { await Promise.all([refreshStatus(), refreshSMS(), refreshClients()]); }
@@ -78,10 +157,17 @@ async function refreshStatus() {
     const r = await api('api/v1/status');
     S.status = r; S.calls = r.calls || [];
     renderStatus();
-  } catch (e) { /* 401 handled in api */ }
+  } catch (e) { /* 401 handled in api; network errors mark offline */ }
 }
 async function refreshSMS() {
-  try { const r = await api('api/v1/sms'); S.sms = r.sms || []; renderSMS(); } catch (e) {}
+  try {
+    const r = await api('api/v1/sms');
+    const list = (r.sms || []).slice().sort((a, b) => tsOf(a) - tsOf(b));
+    S.sms = list;
+    initSeen(list);
+    recomputeUnread();
+    renderSMS();
+  } catch (e) {}
 }
 async function refreshClients() {
   try { const r = await api('api/v1/clients'); S.clients = r.clients || []; renderClients(); } catch (e) {}
@@ -93,12 +179,16 @@ function connectEvents() {
   if (!window.EventSource) return;
   const es = new EventSource('api/v1/events?token=' + encodeURIComponent(S.token));
   S.es = es;
-  es.onopen = () => { clearTimeout(es._retry); };
-  es.onerror = () => { /* browser auto-reconnects */ };
+  es.onopen = () => {
+    // 断线期间漏掉的事件（含挂断）在这里补齐
+    netOk();
+    refreshAll();
+  };
+  es.onerror = () => { /* browser auto-reconnects; status polling marks offline */ };
   const on = (name, fn) => es.addEventListener(name, ev => { try { fn(JSON.parse(ev.data)); } catch (e) {} });
   on('sms.new', (ev) => { refreshSMS(); if (ev.sms && ev.sms.dir === 'in') toast('新短信: ' + ev.sms.peer); });
   on('call.update', (ev) => { if (ev.call) handleCallUpdate(ev.call); });
-  on('status', (ev) => { if (ev.status) { refreshStatus(); } });
+  on('status', (ev) => { if (ev.status) refreshStatus(); });
 }
 
 /* ---------------------------------------------------------------- render */
@@ -107,11 +197,22 @@ function renderStatus() {
   const dev = (S.status && S.status.device) || {};
   $('dev-name').textContent = dev.name || (S.info && S.info.name) || '';
   const dot = $('modem-dot');
-  dot.className = 'dot ' + (st.present && st.registered ? 'on' : 'off');
-  $('st-operator').textContent = st.operator || (st.registered ? '已注册' : '无服务');
+  dot.className = 'dot ' + (st.present && st.registered ? 'on' : (st.present ? '' : 'off'));
+  let opText = '运营商未知', regText = '未检测到基带';
+  if (st.present) {
+    if (st.registered) {
+      opText = st.operator || '运营商未知';
+      regText = '已注册';
+    } else {
+      opText = st.operator || '运营商未知';
+      regText = 'SIM 已识别 · 等待驻网';
+    }
+  }
+  $('st-operator').textContent = opText;
   const bars = document.querySelectorAll('#st-signal i');
-  bars.forEach((b, i) => b.classList.toggle('on', i < (st.signal || 0)));
-  const reg = $('st-reg'); reg.textContent = st.registered ? '已注册' : '未注册';
+  const sig = st.present && st.registered && typeof st.signal === 'number' ? st.signal : 0;
+  bars.forEach((b, i) => b.classList.toggle('on', i < sig));
+  const reg = $('st-reg'); reg.textContent = regText;
   $('st-backend').textContent = st.backend || '—';
   $('st-relay').textContent = '中继：' + ((S.status && S.status.relay) || '未配置');
   $('st-number').textContent = st.number || '—';
@@ -127,60 +228,187 @@ function renderStatus() {
   renderCalls();
 }
 
-function renderSMS() {
-  const box = $('sms-list');
-  if (!S.sms.length) { box.innerHTML = '<div class="empty">暂无短信</div>'; return; }
-  box.innerHTML = S.sms.map(m => {
-    const cls = m.dir === 'out' ? 'out' : 'in';
-    const peer = m.dir === 'out' ? ('发至 ' + esc(m.peer)) : esc(m.peer);
-    return '<div class="sms ' + cls + '"><div>' + esc(m.text) + '</div>' +
-      '<div class="meta"><span>' + peer + '</span><span>' + esc(fmtTime(m.ts)) + '</span></div></div>';
+/* ---------------------------------------------------------------- SMS threads */
+const SMS = { thread: null, seen: {}, unread: {}, seenInit: false, renderedMax: {} };
+
+function loadSeen() {
+  try { SMS.seen = JSON.parse(localStorage.getItem(SEEN_KEY) || '{}') || {}; } catch (e) { SMS.seen = {}; }
+}
+function saveSeen() {
+  try { localStorage.setItem(SEEN_KEY, JSON.stringify(SMS.seen)); } catch (e) {}
+}
+function initSeen(list) {
+  if (SMS.seenInit) return;
+  SMS.seenInit = true;
+  let changed = false;
+  for (const m of list) {
+    if (m.dir !== 'in') continue;
+    const p = m.peer || '';
+    if (p in SMS.seen) continue;
+    // Respect the modem's read flag on first load: unread (read:false) rows
+    // start above the watermark and light up the badge.
+    SMS.seen[p] = 0; changed = true;
+    if (m.read !== false) {
+      const t = tsOf(m);
+      if (t > SMS.seen[p]) SMS.seen[p] = t;
+    }
+  }
+  if (changed) saveSeen();
+}
+function markSeen(peer) {
+  if (!peer) return;
+  let max = 0;
+  for (const m of S.sms) if ((m.peer || '') === peer) max = Math.max(max, tsOf(m));
+  const cur = SMS.seen[peer] || 0;
+  if (max > cur) { SMS.seen[peer] = max; saveSeen(); recomputeUnread(); }
+}
+function recomputeUnread() {
+  const u = {};
+  const open = SMS.thread || null;
+  for (const m of S.sms) {
+    if (m.dir !== 'in') continue;
+    const p = m.peer || '';
+    if (p === open) continue;
+    if (tsOf(m) > (SMS.seen[p] || 0)) u[p] = (u[p] || 0) + 1;
+  }
+  SMS.unread = u;
+  const total = Object.values(u).reduce((a, b) => a + b, 0);
+  const badge = $('sms-badge');
+  if (badge) {
+    badge.textContent = total > 99 ? '99+' : String(total);
+    badge.classList.toggle('hidden', total === 0);
+  }
+  document.title = (total ? '(' + total + ') ' : '') + 'SIMGate · 随身 5G 通话短信网关';
+}
+
+function threads() {
+  const map = new Map();
+  for (const m of S.sms) {
+    const p = m.peer || '';
+    let t = map.get(p);
+    if (!t) { t = { peer: p, last: m, ts: tsOf(m), count: 0 }; map.set(p, t); }
+    t.count++;
+    if (tsOf(m) >= t.ts) { t.last = m; t.ts = tsOf(m); }
+  }
+  return Array.from(map.values()).sort((a, b) => b.ts - a.ts);
+}
+
+function renderSMS(forceBottom) {
+  if (SMS.thread === null) { renderThreads(); return; }
+  renderThreadView(!!forceBottom);
+}
+
+function renderThreads() {
+  const ul = $('thread-list'), empty = $('thread-empty');
+  if (!ul) return;
+  const list = threads();
+  empty.classList.toggle('hidden', list.length > 0);
+  ul.innerHTML = list.map(t => {
+    const m = t.last;
+    const preview = (m.dir === 'out' ? '我: ' : '') + (m.text || '');
+    const un = SMS.unread[t.peer] || 0;
+    const initial = (t.peer || '?').replace(/^\+?86/, '').slice(-2) || '?';
+    return '<li class="thread" data-peer="' + esc(t.peer) + '">' +
+      '<span class="avatar">' + esc(initial) + '</span>' +
+      '<span class="thread-main"><span class="thread-name">' + esc(t.peer || '未知号码') + '</span>' +
+      '<span class="thread-preview">' + esc(preview) + '</span></span>' +
+      '<span class="thread-side"><span class="thread-time">' + esc(fmtTime(t.ts)) + '</span>' +
+      (un ? '<span class="unread">' + (un > 99 ? '99+' : un) + '</span>' : '') + '</span></li>';
   }).join('');
-  box.scrollTop = box.scrollHeight;
+  ul.querySelectorAll('.thread').forEach(li => li.onclick = () => openThread(li.dataset.peer));
 }
 
-function currentCall() {
-  if (!S.calls.length) return null;
-  const rank = { ringing: 4, active: 3, dialing: 2, alerting: 2, held: 1 };
-  return S.calls.slice().sort((a, b) => (rank[b.state] || 0) - (rank[a.state] || 0))[0];
+function showThreadView() {
+  $('sms-threads').classList.add('hidden');
+  $('sms-thread-view').classList.remove('hidden');
+}
+function openThread(peer) {
+  SMS.thread = peer;
+  SMS.renderedMax[peer] = SMS.renderedMax[peer] || 0;
+  showThreadView();
+  $('sms-to').classList.toggle('hidden', !!peer);
+  $('sms-to').value = peer || '';
+  $('sms-thread-title').textContent = peer || '新信息';
+  const sub = $('sms-thread-sub');
+  sub.textContent = peer ? '' : '输入号码发送第一条短信';
+  if (peer) { markSeen(peer); loadRegion(peer); }
+  renderSMS(true);
+  recomputeUnread();
+  $('sms-text').focus();
+}
+function closeThread() {
+  SMS.thread = null;
+  $('sms-thread-view').classList.add('hidden');
+  $('sms-threads').classList.remove('hidden');
+  recomputeUnread();
+  renderSMS();
 }
 
-function renderCalls() {
-  const c = currentCall();
-  const card = $('call-card'), banner = $('active-call-banner');
-  if (!c) {
-    card.classList.add('hidden');
-    banner.classList.add('hidden');
-    stopAudio();
+function scrollThreadBottom(smooth) {
+  const box = $('sms-list'); if (!box) return;
+  if (smooth && box.scrollTo) box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' });
+  else box.scrollTop = box.scrollHeight;
+  const chip = $('sms-newchip'); if (chip) chip.classList.add('hidden');
+}
+
+function renderThreadView(forceBottom) {
+  const box = $('sms-list');
+  const peer = SMS.thread;
+  const list = peer ? S.sms.filter(m => (m.peer || '') === peer) : [];
+  const near = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  const oldMax = SMS.renderedMax[peer] || 0;
+  const newMax = list.length ? tsOf(list[list.length - 1]) : 0;
+  const grew = newMax > oldMax && oldMax > 0;
+  SMS.renderedMax[peer] = newMax;
+
+  if (!list.length) {
+    box.innerHTML = '<div class="empty">' + (peer ? '暂无短信' : '输入号码和内容，发送第一条短信') + '</div>';
+    $('sms-newchip').classList.add('hidden');
     return;
   }
-  const rank = { ringing: '来电', active: '通话中', dialing: '拨号中', alerting: '振铃中', held: '保持' };
-  card.classList.remove('hidden');
-  $('call-state').textContent = (rank[c.state] || c.state) + (c.dir === 'in' ? ' · 来电' : ' · 去电');
-  $('call-number').textContent = c.number;
-  $('btn-answer').classList.toggle('hidden', !(c.state === 'ringing' && c.dir === 'in'));
-  $('btn-audio').classList.toggle('hidden', c.state !== 'active');
-  $('btn-audio').classList.toggle('active', A.on);
-  $('btn-audio').textContent = A.on ? '音频开' : '音频';
-  updateAudioHint();
-  if (c.state === 'active' && A.armed && A.available && (!A.on || A.callId !== c.id)) startAudio(c);
-  if (c.state !== 'active' && A.on) stopAudio(true);
-  banner.classList.remove('hidden');
-  $('banner-text').textContent = (rank[c.state] || c.state) + ' ' + c.number;
-  $('banner-hangup').onclick = () => hangup(c.id);
-  if (c.state === 'active') {
-    clearInterval(S.callTimer);
-    const t0 = new Date(c.started_at || Date.now()).getTime();
-    const tick = () => {
-      const cc = currentCall(); if (!cc || cc.id !== c.id || cc.state !== 'active') return;
-      $('call-state').textContent = '通话中 · ' + fmtDur((Date.now() - t0) / 1000);
-    };
-    tick(); S.callTimer = setInterval(tick, 1000);
+  box.innerHTML = list.map(m => {
+    const cls = m.dir === 'out' ? 'out' : 'in';
+    let status = '';
+    if (m.dir === 'out') status = m.status === 'failed' ? '发送失败' : (m.status === 'pending' ? '发送中' : '已提交');
+    return '<div class="sms ' + cls + '" data-id="' + esc(m.id) + '">' +
+      '<div class="sms-text">' + esc(m.text) + '</div>' +
+      '<div class="meta"><span>' + esc(fmtTime(m.ts)) + (status ? ' · ' + esc(status) : '') + '</span>' +
+      '<button class="sms-del" data-del="' + esc(m.id) + '" aria-label="删除这条短信" title="删除">×</button></div></div>';
+  }).join('');
+  box.querySelectorAll('[data-del]').forEach(b => b.onclick = () => deleteSMS(b.dataset.del));
+
+  if (forceBottom || near) {
+    scrollThreadBottom(false);
+    markSeen(peer);
+  } else if (grew) {
+    $('sms-newchip').classList.remove('hidden');
   }
 }
 
+async function deleteSMS(id) {
+  if (!confirm('删除这条短信？将同时删除模块内记录，无法撤销，也不会撤回已发送短信。')) return;
+  try {
+    await api('api/v1/sms/' + encodeURIComponent(id), { method: 'DELETE' });
+    await refreshSMS();
+    toast('已删除');
+  } catch (e) {
+    if (e.code === 'unconfirmed' || /未确认/.test(e.message)) { toast('删除结果未确认，请刷新核对，不要立即重复删除', 4000); await refreshSMS(); }
+    else toast(e.message);
+  }
+}
+
+function loadRegion(peer) {
+  const sub = $('sms-thread-sub'); if (!sub || !peer) return;
+  if (!(S.features && S.features.region)) return;
+  api('api/v1/region?number=' + encodeURIComponent(peer)).then(r => {
+    if (SMS.thread === peer && r && r.region) sub.textContent = r.region;
+  }).catch(() => {});
+}
+
+/* ---------------------------------------------------------------- clients */
 function renderClients() {
   const ul = $('client-list');
+  if (!ul) return;
   if (!S.clients.length) { ul.innerHTML = '<li><span class="sub">还没有已配对的客户端</span></li>'; return; }
   ul.innerHTML = S.clients.map(c =>
     '<li><div><div>' + esc(c.name) + '</div><div class="sub">' + esc(c.id) + ' · ' + esc(fmtTime(c.created_at)) + '</div></div>' +
@@ -214,19 +442,38 @@ async function doPair() {
 
 function logoutLocal() {
   S.token = ''; localStorage.removeItem(TOKEN_KEY);
+  clearTimers();
+  stopAudio();
+  stopRing();
+  NET.online = true; NET.retryAt = 0; stopNetTick();
   if (S.es) { S.es.close(); S.es = null; }
+  SMS.thread = null;
   showPair();
 }
 
 async function sendSMS(ev) {
   ev.preventDefault();
-  const to = $('sms-to').value.trim(), text = $('sms-text').value.trim();
-  if (!to || !text) { toast('请填写号码和内容'); return; }
+  const to = (SMS.thread && SMS.thread !== '') ? SMS.thread : $('sms-to').value.trim();
+  const text = $('sms-text').value.trim();
+  if (!to || !text) { toast('请填写收件人和内容'); return; }
   $('sms-send').disabled = true;
   try {
     await api('api/v1/sms', { method: 'POST', body: JSON.stringify({ to, text }) });
-    $('sms-text').value = ''; await refreshSMS();
-  } catch (e) { toast(e.message); }
+    $('sms-text').value = '';
+    if (SMS.thread === null || SMS.thread === '') {
+      SMS.thread = to; showThreadView();
+      $('sms-to').classList.toggle('hidden', true);
+      $('sms-thread-title').textContent = to;
+      $('sms-thread-sub').textContent = '';
+      loadRegion(to);
+    }
+    await refreshSMS();
+    scrollThreadBottom(false);
+    markSeen(to);
+  } catch (e) {
+    if (e.code === 'unconfirmed') { toast('发送结果未确认，请先刷新核对，不要直接重发', 4200); await refreshSMS(); }
+    else toast(e.message);
+  }
   $('sms-send').disabled = false;
 }
 
@@ -234,9 +481,14 @@ async function dial() {
   const num = S.dial.trim();
   if (!num) { toast('请输入号码'); return; }
   armAudio(); // 在点击手势内申请麦克风/音频上下文
-  try { const r = await api('api/v1/call/dial', { method: 'POST', body: JSON.stringify({ number: num }) });
-    S.calls.push(r.call); renderCalls(); switchTab('call');
-  } catch (e) { toast(e.message); }
+  try {
+    const r = await api('api/v1/call/dial', { method: 'POST', body: JSON.stringify({ number: num }) });
+    if (r && r.call) { S.calls.push(r.call); renderCalls(); }
+    switchTab('call');
+  } catch (e) {
+    if (e.code === 'unconfirmed') { toast('拨号结果未确认，请先查看通话状态，不要重复拨号', 4200); refreshStatus(); }
+    else toast(e.message);
+  }
 }
 async function hangup(id) {
   try { await api('api/v1/call/hangup', { method: 'POST', body: JSON.stringify({ id }) }); stopAudio(); }
@@ -249,11 +501,30 @@ async function answer(id) {
   try { await api('api/v1/call/answer', { method: 'POST', body: JSON.stringify({ id }) }); }
   catch (e) { toast(e.message); }
 }
+async function toggleHold() {
+  const c = currentCall(); if (!c) return;
+  const to = c.state === 'held' ? 'resume' : 'hold';
+  try {
+    await api('api/v1/call/' + to, { method: 'POST', body: JSON.stringify({ id: c.id }) });
+    await refreshStatus();
+  } catch (e) { toast(e.message); }
+}
+async function sendDTMF(digit) {
+  const c = currentCall();
+  if (!c || c.state !== 'active') { toast('通话接通后才能发送按键'); return; }
+  const el = $('dtmf-display');
+  if (el) {
+    const cur = el.textContent === '—' ? '' : el.textContent;
+    el.textContent = (cur + digit).slice(-40) || '—';
+  }
+  try { await api('api/v1/call/dtmf', { method: 'POST', body: JSON.stringify({ id: c.id, digit }) }); }
+  catch (e) { toast(e.message); }
+}
 
 /* ---------------------------------------------------------------- call audio (8 kHz mono S16LE PCM over HTTPS) */
 const A = {
   available: false, on: false, armed: false, callId: null, gen: 0,
-  ac: null, stream: null, micPromise: null,
+  ac: null, stream: null, micPromise: null, gesture: false, muted: false,
   playBuf: null, playPos: 0, playNode: null,
   micSrc: null, micNode: null, micZero: null, micQ: [],
   abortOut: null, uplinkTimer: null, uplinkBusy: false, upT0: 0, upSent: 0,
@@ -284,10 +555,18 @@ function updateAudioHint() {
   el.classList.toggle('hidden', !html);
 }
 
+function updateRingHint() {
+  const el = $('ring-hint'); if (!el) return;
+  const show = !!S.token && !!(S.info && S.info.audio !== false) && !A.gesture;
+  el.classList.toggle('hidden', !show);
+}
+
 function setAudioState(txt) { const el = $('audio-state'); if (el) el.textContent = txt || ''; }
 function updateAudioUI() {
   const b = $('btn-audio'); if (b) { b.classList.toggle('active', A.on); b.textContent = A.on ? '音频开' : '音频'; }
-  if (A.on) setAudioState(A.ringTimer ? '' : '手机通话音频已开启');
+  const m = $('btn-mute'); if (m) { m.classList.toggle('active', A.muted); m.textContent = A.muted ? '取消静音' : '静音'; }
+  if (A.on) setAudioState(A.ringTimer ? '' : (A.muted ? '已静音' : '手机通话音频已开启'));
+  else if (!A.ringTimer) setAudioState('');
 }
 
 function primeAudioContext() {
@@ -325,23 +604,24 @@ function armAudio() {
 /* ---------------------------------------------------------------- ringtone */
 function startRing() {
   if (A.ringTimer) return;
+  const ctx = primeAudioContext();
+  if (!ctx || ctx.state !== 'running') updateRingHint();
   const beep = () => {
-    const ctx = A.ac; if (!ctx || ctx.state !== 'running') return;
+    const c = A.ac; if (!c || c.state !== 'running') return;
     try {
-      const t0 = ctx.currentTime;
+      const t0 = c.currentTime;
       [[880, 0], [880, 0.5]].forEach(([f, d]) => {
-        const o = ctx.createOscillator(), g = ctx.createGain();
+        const o = c.createOscillator(), g = c.createGain();
         o.type = 'sine'; o.frequency.value = f;
         g.gain.setValueAtTime(0, t0 + d);
         g.gain.linearRampToValueAtTime(0.22, t0 + d + 0.02);
         g.gain.setValueAtTime(0.22, t0 + d + 0.32);
         g.gain.linearRampToValueAtTime(0, t0 + d + 0.4);
-        o.connect(g); g.connect(ctx.destination);
+        o.connect(g); g.connect(c.destination);
         o.start(t0 + d); o.stop(t0 + d + 0.45);
       });
     } catch (e) {}
   };
-  primeAudioContext();
   beep();
   A.ringTimer = setInterval(beep, 2400);
 }
@@ -350,11 +630,71 @@ function stopRing() {
 }
 
 /* ---------------------------------------------------------------- call state */
+function currentCall() {
+  if (!S.calls.length) return null;
+  const rank = { ringing: 4, active: 3, dialing: 2, alerting: 2, held: 1 };
+  return S.calls.slice().sort((a, b) => (rank[b.state] || 0) - (rank[a.state] || 0))[0];
+}
+
+function renderCalls() {
+  const c = currentCall();
+  const card = $('call-card'), banner = $('active-call-banner'), dialer = document.querySelector('.dialer');
+  if (!c) {
+    stopCallTimer();
+    card.classList.add('hidden');
+    banner.classList.add('hidden');
+    $('dtmf-panel').classList.add('hidden');
+    if (dialer) dialer.classList.remove('hidden');
+    S.dtmfCall = null;
+    if (A.on || A.armed || A.stream) stopAudio();
+    return;
+  }
+  if (dialer) dialer.classList.add('hidden');
+  const rank = { ringing: '来电', active: '通话中', dialing: '拨号中', alerting: '对方振铃中', held: '保持中' };
+  card.classList.remove('hidden');
+  $('call-state').textContent = (rank[c.state] || c.state) + (c.dir === 'in' ? ' · 来电' : ' · 去电');
+  $('call-number').textContent = c.number || '未知号码';
+  $('btn-answer').classList.toggle('hidden', !(c.state === 'ringing' && c.dir === 'in'));
+  $('btn-audio').classList.toggle('hidden', c.state !== 'active');
+  $('btn-mute').classList.toggle('hidden', c.state !== 'active');
+  $('btn-dtmf').classList.toggle('hidden', c.state !== 'active');
+  $('btn-hold').classList.toggle('hidden', !((c.state === 'active' || c.state === 'held') && S.features && S.features.hold));
+  $('btn-hold').textContent = c.state === 'held' ? '恢复' : '保持';
+  $('btn-hold').classList.toggle('active', c.state === 'held');
+  $('btn-audio').classList.toggle('active', A.on);
+  $('btn-audio').textContent = A.on ? '音频开' : '音频';
+  if (S.dtmfCall !== c.id) { S.dtmfCall = c.id; $('dtmf-display').textContent = '—'; }
+  updateAudioHint();
+  if (c.state === 'active' && A.armed && A.available && (!A.on || A.callId !== c.id)) startAudio(c);
+  if (c.state !== 'active' && A.on) stopAudio(true);
+  banner.classList.remove('hidden');
+  $('banner-text').textContent = (rank[c.state] || c.state) + ' ' + (c.number || '');
+  $('banner-hangup').onclick = () => hangup(c.id);
+  if (c.state === 'active') {
+    if (!S.callTimer) startCallTimer(c);
+  } else {
+    stopCallTimer();
+  }
+}
+
+function startCallTimer(c) {
+  stopCallTimer();
+  const t0 = new Date(c.started_at || Date.now()).getTime();
+  const tick = () => {
+    const cc = currentCall();
+    if (!cc || cc.id !== c.id || cc.state !== 'active') { stopCallTimer(); return; }
+    const el = $('call-timer');
+    if (el) el.textContent = fmtDur((Date.now() - t0) / 1000);
+  };
+  tick();
+  S.callTimer = setInterval(tick, 1000);
+}
+
 function handleCallUpdate(c) {
   if (c.state === 'ended') {
     S.calls = S.calls.filter(x => x.id !== c.id);
     if (A.callId === c.id) { A.armed = false; stopAudio(); }
-    if (!S.calls.length) stopRing();
+    if (!S.calls.length) { stopRing(); stopCallTimer(); }
     toast('通话结束');
     renderCalls();
     return;
@@ -402,7 +742,7 @@ function micPush(inp, sr) {
   if (A.micQ.length > 9600) A.micQ.splice(0, A.micQ.length - 9600); // 最多缓 1.2 秒
 }
 
-// 上行按真实时间连续发送（无语音时补静音帧），与设备端 aplay 的 8 kHz 时钟同步。
+// 上行按真实时间连续发送（无语音/静音时补静音帧），与设备端 aplay 的 8 kHz 时钟同步。
 function uplinkTick() {
   if (!A.on || !A.callId || A.uplinkBusy) return;
   const now = performance.now();
@@ -413,7 +753,7 @@ function uplinkTick() {
   A.upSent += want;
   const out = new Int16Array(want);
   const take = A.micQ.splice(0, want);
-  out.set(take);
+  if (!A.muted) out.set(take);
   A.uplinkBusy = true;
   const cid = A.callId, gen = A.gen;
   fetch('api/v1/audio/in?call=' + encodeURIComponent(cid), {
@@ -514,13 +854,15 @@ function stopAudio(keepMic) {
   if (!keepMic) {
     try { if (A.stream) A.stream.getTracks().forEach(t => t.stop()); } catch (e) {}
     A.stream = null; A.micPromise = null;
+    A.armed = false;
+    A.muted = false;
   }
   updateAudioUI();
 }
 
 async function toggleAudio() {
   const c = currentCall();
-  if (!A.available) { updateAudioHint(); toast('双向语音需要 HTTPS 打开本页（见下方提示）'); return; }
+  if (!A.available) { updateAudioHint(); toast('双向语音需要 HTTPS 打开本页（见提示）'); return; }
   if (A.on) { A.armed = false; stopAudio(); return; }
   A.armed = true;
   primeAudioContext(); getMic();
@@ -528,8 +870,18 @@ async function toggleAudio() {
   updateAudioUI();
 }
 
+function toggleMute() {
+  A.muted = !A.muted;
+  if (A.muted) A.micQ = [];
+  updateAudioUI();
+  if (!A.on) toast(A.muted ? '已静音（开启音频后生效）' : '已取消静音');
+}
+
 // 任意点击都顺便唤醒音频上下文（iOS 需要在用户手势里 resume）
-document.addEventListener('pointerdown', () => { if (!A.ac || A.ac.state === 'suspended') primeAudioContext(); }, { passive: true });
+document.addEventListener('pointerdown', () => {
+  if (!A.gesture) { A.gesture = true; updateRingHint(); }
+  if (!A.ac || A.ac.state === 'suspended') primeAudioContext();
+}, { passive: true });
 
 /* ---------------------------------------------------------------- UI wiring */
 function switchTab(view) {
@@ -539,10 +891,30 @@ function switchTab(view) {
 }
 
 function bindUI() {
+  loadSeen();
   $('pair-btn').onclick = doPair;
+  $('pair-code').addEventListener('input', () => {
+    const el = $('pair-code');
+    const v = el.value.replace(/\D/g, '').slice(0, 6);
+    if (el.value !== v) el.value = v;
+    $('pair-err').textContent = '';
+  });
   $('pair-code').addEventListener('keydown', e => { if (e.key === 'Enter') doPair(); });
-  $('refresh-btn').onclick = () => { refreshAll().then(() => toast('已刷新')); };
+  $('refresh-btn').onclick = () => {
+    NET.online = true; NET.retryAt = 0; renderNet();
+    Promise.all([refreshStatus(), refreshSMS(), refreshClients()]).then(() => toast('已刷新'));
+  };
+  $('net-retry').onclick = () => { NET.retryAt = 0; reconnect(); };
+  $('net-pause').onclick = () => {
+    NET.auto = !NET.auto;
+    if (NET.auto) { NET.retryAt = Date.now() + 1000; startNetTick(); }
+    renderNet();
+  };
+  $('ring-hint').onclick = () => { A.gesture = true; primeAudioContext(); updateRingHint(); };
   $('sms-form').onsubmit = sendSMS;
+  $('sms-new-btn').onclick = () => openThread('');
+  $('sms-back').onclick = closeThread;
+  $('sms-newchip').onclick = () => { scrollThreadBottom(true); if (SMS.thread) markSeen(SMS.thread); };
   $('dial-call').onclick = dial;
   $('dial-del').onclick = () => { S.dial = S.dial.slice(0, -1); renderDial(); };
   $('dial-clear').onclick = () => { S.dial = ''; renderDial(); };
@@ -550,9 +922,23 @@ function bindUI() {
   $('btn-hangup').onclick = () => { const c = currentCall(); if (c) hangup(c.id); };
   $('btn-answer').onclick = () => { const c = currentCall(); if (c) answer(c.id); };
   $('btn-audio').onclick = toggleAudio;
+  $('btn-mute').onclick = toggleMute;
+  $('btn-dtmf').onclick = () => $('dtmf-panel').classList.toggle('hidden');
+  $('dtmf-close').onclick = () => $('dtmf-panel').classList.add('hidden');
+  $('btn-hold').onclick = toggleHold;
+  document.querySelectorAll('#dtmf-pad button').forEach(b => b.onclick = () => sendDTMF(b.dataset.d));
   $('logout-btn').onclick = () => { logoutLocal(); };
   document.querySelectorAll('.tab').forEach(t => t.onclick = () => switchTab(t.dataset.view));
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.token) refreshStatus(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && S.token && NET.online) refreshStatus(); });
+  // 桌面键盘：数字/*/# 输入，Backspace 删除，Enter 拨号（输入框内不拦截）
+  document.addEventListener('keydown', (e) => {
+    if (S.tab !== 'call' || !S.token) return;
+    const tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (/^[0-9*#]$/.test(e.key)) { if (S.dial.length < 20) S.dial += e.key; renderDial(); e.preventDefault(); }
+    else if (e.key === 'Backspace') { S.dial = S.dial.slice(0, -1); renderDial(); e.preventDefault(); }
+    else if (e.key === 'Enter') { dial(); e.preventDefault(); }
+  });
 }
 function renderDial() { $('dial-display').textContent = S.dial || '输入号码'; }
 

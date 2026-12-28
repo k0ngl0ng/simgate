@@ -1,0 +1,7 @@
+Google libphonenumber (Apache-2.0) + ls0f/phone HLR dataset v2312 (MIT/BSD). Updated 2026-11-20 for full 130-199 mobile prefix coverage. Offline prefix lookup only; no live network queries.
+https://github.com/google/libphonenumber
+https://github.com/ls0f/phone
+en86.txt 24035aee210bf7885d41cdfecfbc645edc6e2fb7519b6ee270b32e73f91ad6c7
+LICENSE a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9
+countries.json 62a2c8ca4c0bbcb4b7146140a0c6fae5538f409dc29d78c1813a63ca59d5d6ed
+zh86.txt 913c0864cabd74a147f8319fc277ce23ddf2c47cfa8bcefb46899fc13e5e9f8f

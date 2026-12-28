@@ -78,10 +78,17 @@ type Modem interface {
 	Status(ctx context.Context) (Status, error)
 	ListSMS(ctx context.Context) ([]SMS, error)
 	SendSMS(ctx context.Context, to, text string) (SMS, error)
+	// DeleteSMS removes one stored message. Backends that cannot delete
+	// module-side records return ErrUnsupported (local-only records are
+	// still removed from the in-memory list).
+	DeleteSMS(ctx context.Context, id string) error
 	ActiveCalls(ctx context.Context) ([]Call, error)
 	Dial(ctx context.Context, number string) (Call, error)
 	Answer(ctx context.Context, id string) error
 	Hangup(ctx context.Context, id string) error
+	// Hold parks an active call; Resume brings a held call back.
+	Hold(ctx context.Context, id string) error
+	Resume(ctx context.Context, id string) error
 	SendDTMF(ctx context.Context, id, digit string) error
 	OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 	Events() <-chan Event

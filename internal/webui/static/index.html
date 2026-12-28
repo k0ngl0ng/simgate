@@ -53,6 +53,15 @@
       </button>
     </header>
 
+    <!-- 断线横幅：连接断开 / 自动重连倒计时 / 暂停 -->
+    <div id="net-banner" class="net-banner hidden" role="status" aria-live="polite">
+      <span id="net-text">连接已断开</span>
+      <span class="net-actions">
+        <button class="btn ghost sm" id="net-retry">立即重连</button>
+        <button class="btn ghost sm" id="net-pause">暂停</button>
+      </span>
+    </div>
+
     <main class="content">
       <!-- 状态 -->
       <section id="view-status" class="view">
@@ -81,6 +90,9 @@
           <button class="btn danger sm" id="banner-hangup">挂断</button>
         </div>
 
+        <button id="ring-hint" class="ring-hint hidden" type="button">点一下屏幕，启用来电响铃与通话音频</button>
+        <p id="audio-hint" class="tiny hidden"></p>
+
         <div class="card">
           <h3>基带信息</h3>
           <dl class="kv">
@@ -94,18 +106,35 @@
         </div>
       </section>
 
-      <!-- 短信 -->
+      <!-- 短信：会话列表 / 会话详情 -->
       <section id="view-sms" class="view hidden">
-        <div id="sms-list" class="sms-list">
-          <div class="empty">暂无短信</div>
-        </div>
-        <form id="sms-form" class="composer">
-          <input id="sms-to" type="tel" placeholder="收件人号码" autocomplete="off">
-          <div class="composer-row">
-            <input id="sms-text" type="text" placeholder="输入短信内容…" autocomplete="off">
-            <button class="btn primary" type="submit" id="sms-send">发送</button>
+        <div id="sms-threads" class="threads">
+          <div class="list-head">
+            <h3>短信</h3>
+            <button id="sms-new-btn" class="btn ghost sm" type="button">新信息</button>
           </div>
-        </form>
+          <ul id="thread-list" class="thread-list"></ul>
+          <div id="thread-empty" class="empty">暂无短信</div>
+        </div>
+
+        <div id="sms-thread-view" class="thread-view hidden">
+          <div class="thread-head">
+            <button id="sms-back" class="btn ghost sm" type="button">返回</button>
+            <div class="thread-title">
+              <strong id="sms-thread-title">—</strong>
+              <span id="sms-thread-sub" class="sub"></span>
+            </div>
+          </div>
+          <div id="sms-list" class="sms-list"></div>
+          <button id="sms-newchip" class="newchip hidden" type="button">新消息 ↓</button>
+          <form id="sms-form" class="composer">
+            <input id="sms-to" type="tel" placeholder="收件人号码" autocomplete="off">
+            <div class="composer-row">
+              <input id="sms-text" type="text" placeholder="输入短信内容…" autocomplete="off" maxlength="500">
+              <button class="btn primary" type="submit" id="sms-send">发送</button>
+            </div>
+          </form>
+        </div>
       </section>
 
       <!-- 电话 -->
@@ -113,13 +142,28 @@
         <div id="call-card" class="card call-card hidden">
           <div class="call-state" id="call-state">拨号中…</div>
           <div class="call-number" id="call-number">—</div>
+          <div class="call-timer" id="call-timer"></div>
           <div class="call-actions">
             <button class="btn round success hidden" id="btn-answer">接听</button>
             <button class="btn round danger" id="btn-hangup">挂断</button>
-            <button class="btn round ghost hidden" id="btn-audio" title="实验性语音通道">音频</button>
+          </div>
+          <div class="call-actions secondary">
+            <button class="btn ghost sm hidden" id="btn-mute">静音</button>
+            <button class="btn ghost sm hidden" id="btn-dtmf">按键</button>
+            <button class="btn ghost sm hidden" id="btn-hold">保持</button>
+            <button class="btn ghost sm hidden" id="btn-audio" title="实验性语音通道">音频</button>
+          </div>
+          <div id="dtmf-panel" class="dtmf-panel hidden">
+            <div class="dtmf-display" id="dtmf-display">—</div>
+            <div class="dtmf-pad" id="dtmf-pad">
+              <button data-d="1">1</button><button data-d="2">2</button><button data-d="3">3</button>
+              <button data-d="4">4</button><button data-d="5">5</button><button data-d="6">6</button>
+              <button data-d="7">7</button><button data-d="8">8</button><button data-d="9">9</button>
+              <button data-d="*">*</button><button data-d="0">0</button><button data-d="#">#</button>
+            </div>
+            <button class="btn ghost sm" id="dtmf-close" type="button">收起</button>
           </div>
           <p class="tiny" id="audio-state"></p>
-          <p class="tiny hidden" id="audio-hint"></p>
         </div>
 
         <div class="card dialer">
@@ -166,7 +210,10 @@
         <svg viewBox="0 0 24 24"><path d="M4 13h4v7H4zM10 8h4v12h-4zM16 4h4v16h-4z" fill="currentColor"/></svg><span>状态</span>
       </button>
       <button class="tab" data-view="sms">
-        <svg viewBox="0 0 24 24"><path d="M4 5h16a1 1 0 011 1v10a1 1 0 01-1 1H9l-5 4V6a1 1 0 011-1z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg><span>短信</span>
+        <span class="tab-ico">
+          <svg viewBox="0 0 24 24"><path d="M4 5h16a1 1 0 011 1v10a1 1 0 01-1 1H9l-5 4V6a1 1 0 011-1z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+          <span class="tab-badge hidden" id="sms-badge">0</span>
+        </span><span>短信</span>
       </button>
       <button class="tab" data-view="call">
         <svg viewBox="0 0 24 24"><path d="M5 4h4l2 5-2.5 1.5a12 12 0 005 5L15 13l5 2v4a2 2 0 01-2 2A16 16 0 013 6a2 2 0 012-2z" fill="currentColor"/></svg><span>电话</span>
@@ -177,7 +224,7 @@
     </nav>
   </div>
 </div>
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <script src="app.js"></script>
 </body>
 </html>

@@ -4,6 +4,9 @@ import Security
 struct APIError: LocalizedError {
     var message: String
     var status: Int
+    /// Machine-readable error code from simgated (e.g. "unconfirmed" when a
+    /// modem command timed out and the outcome must be checked, not retried).
+    var code: String? = nil
     var errorDescription: String? { message }
 }
 
@@ -102,8 +105,10 @@ final class APIClient: @unchecked Sendable {
             throw APIError(message: "没有收到服务器响应", status: 0)
         }
         guard (200..<300).contains(http.statusCode) else {
-            let msg = (try? JSONDecoder().decode(ErrorResponse.self, from: data))?.error
-            throw APIError(message: msg ?? "HTTP \(http.statusCode)", status: http.statusCode)
+            let decoded = try? JSONDecoder().decode(ErrorResponse.self, from: data)
+            throw APIError(message: decoded?.error ?? "HTTP \(http.statusCode)",
+                           status: http.statusCode,
+                           code: decoded?.code)
         }
         return http.statusCode
     }
@@ -152,6 +157,20 @@ final class APIClient: @unchecked Sendable {
         return r.sms
     }
 
+    /// Delete one stored message (device-side record as well, when supported).
+    func deleteSMS(id: String) async throws {
+        let enc = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? id
+        let req = try makeRequest("api/v1/sms/\(enc)", method: "DELETE")
+        try await sendVoid(req)
+    }
+
+    /// Offline region label for a number ("广东省深圳市", "北京市", …).
+    func region(number: String) async throws -> String {
+        let req = try makeRequest("api/v1/region", query: ["number": number])
+        let r = try await send(req, RegionResponse.self)
+        return r.region ?? ""
+    }
+
     func dial(number: String) async throws -> Call? {
         struct Body: Encodable { let number: String }
         let body = try JSONEncoder().encode(Body(number: number))
@@ -171,6 +190,22 @@ final class APIClient: @unchecked Sendable {
         struct Body: Encodable { let id: String }
         let body = try JSONEncoder().encode(Body(id: id))
         let req = try makeRequest("api/v1/call/hangup", method: "POST", body: body)
+        try await sendVoid(req)
+    }
+
+    /// Park an active call on hold.
+    func hold(id: String) async throws {
+        struct Body: Encodable { let id: String }
+        let body = try JSONEncoder().encode(Body(id: id))
+        let req = try makeRequest("api/v1/call/hold", method: "POST", body: body)
+        try await sendVoid(req)
+    }
+
+    /// Retrieve a held call.
+    func resume(id: String) async throws {
+        struct Body: Encodable { let id: String }
+        let body = try JSONEncoder().encode(Body(id: id))
+        let req = try makeRequest("api/v1/call/resume", method: "POST", body: body)
         try await sendVoid(req)
     }
 

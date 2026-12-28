@@ -140,6 +140,7 @@ struct ConversationView: View {
     @State private var sending = false
     @State private var sendError: String?
     @State private var visible = false
+    @State private var pendingDelete: SMS?
     @FocusState private var inputFocused: Bool
 
     private var messages: [SMS] {
@@ -159,7 +160,7 @@ struct ConversationView: View {
                                 .padding(.top, 12)
                                 .padding(.bottom, 4)
                         }
-                        BubbleRow(sms: m)
+                        BubbleRow(sms: m, onDelete: { pendingDelete = m })
                         if idx == messages.count - 1 && m.dir == "out" {
                             Text(outStatus(m))
                                 .font(.system(size: 11))
@@ -252,6 +253,20 @@ struct ConversationView: View {
         } message: {
             Text(sendError ?? "")
         }
+        .alert("删除这条短信？", isPresented: Binding(
+            get: { pendingDelete != nil },
+            set: { if !$0 { pendingDelete = nil } }
+        )) {
+            Button("删除", role: .destructive) {
+                if let m = pendingDelete {
+                    model.deleteSMS(m.id)
+                }
+                pendingDelete = nil
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: {
+            Text("将删除本机及模块中的这条记录，无法撤销，也不会撤回已发送短信。")
+        }
     }
 
     private var inputBar: some View {
@@ -314,6 +329,7 @@ struct ConversationView: View {
 
 struct BubbleRow: View {
     let sms: SMS
+    var onDelete: (() -> Void)? = nil
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 4) {
@@ -332,6 +348,13 @@ struct BubbleRow: View {
                         UIPasteboard.general.string = sms.text
                     } label: {
                         Label("拷贝", systemImage: "doc.on.doc")
+                    }
+                    if let onDelete {
+                        Button(role: .destructive) {
+                            onDelete()
+                        } label: {
+                            Label("删除短信", systemImage: "trash")
+                        }
                     }
                 }
             if sms.dir != "out" { Spacer(minLength: 44) }

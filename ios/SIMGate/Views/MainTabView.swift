@@ -61,11 +61,12 @@ struct MainTabView: View {
 }
 
 struct OfflineBanner: View {
+    @EnvironmentObject var model: AppModel
     let state: ConnectionState
 
     var body: some View {
         if state != .online {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 if state == .connecting {
                     ProgressView()
                         .controlSize(.mini)
@@ -73,8 +74,21 @@ struct OfflineBanner: View {
                 } else {
                     Image(systemName: "wifi.exclamationmark")
                 }
-                Text(state.text)
-                    .lineLimit(1)
+                Text(text)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if state != .connecting {
+                    Button(model.autoReconnect ? "暂停" : "恢复") {
+                        model.setAutoReconnect(!model.autoReconnect)
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .foregroundColor(.white.opacity(0.92))
+                    Button("立即重连") {
+                        model.reconnectNow()
+                    }
+                    .font(.footnote.weight(.semibold))
+                    .foregroundColor(.white)
+                }
             }
             .font(.footnote.weight(.medium))
             .foregroundColor(.white)
@@ -83,6 +97,15 @@ struct OfflineBanner: View {
             .background(state == .connecting ? Color.orange : Color.red)
             .clipShape(Capsule())
         }
+    }
+
+    private var text: String {
+        if state == .connecting { return state.text }
+        if !model.autoReconnect { return "自动连接已暂停" }
+        if model.reconnectSeconds > 0 {
+            return "\(state.text) · \(model.reconnectSeconds) 秒后自动重连"
+        }
+        return state.text
     }
 }
 

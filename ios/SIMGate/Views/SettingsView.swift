@@ -442,6 +442,10 @@ struct AudioDiagnosticsView: View {
                 row("正在传输", model.callAudio.isStreaming ? "是" : "否")
                 row("静音", model.callAudio.isMuted ? "是" : "否")
                 row("扬声器", model.callAudio.speakerOn ? "开" : "关")
+                row("录音", model.callAudio.isRecording ? "正在录制 \(DateFmt.clock(model.callAudio.recordingSeconds))" : "未录音")
+                if let url = model.callAudio.lastRecordingURL {
+                    ShareLink(item: url) { Text("导出上次录音") }
+                }
                 row("HTTP 状态", model.callAudio.lastHTTPStatus == 0 ? "—" : "\(model.callAudio.lastHTTPStatus)")
                 if let err = model.callAudio.errorText {
                     Text(err)

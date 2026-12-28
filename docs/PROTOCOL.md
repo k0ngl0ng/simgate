@@ -51,8 +51,12 @@ Authorization: Bearer <token>
 ### GET /api/v1/info（无鉴权）
 
 ```json
-{"product":"SIMGate","version":"0.1.0","device_id":"bd17e4b9","name":"F50","backend":"at","paired":true}
+{"product":"SIMGate","version":"0.1.0","device_id":"bd17e4b9","name":"F50","backend":"at","paired":true,
+ "audio":true,"https":"8443",
+ "features":{"hold":true,"sms_delete":true,"region":true}}
 ```
+
+`features` 告知客户端可选能力：`hold`（通话保持/恢复）、`sms_delete`（删除模块侧短信）、`region`（离线归属地查询）。
 
 ### GET /api/v1/status
 
@@ -89,6 +93,24 @@ Authorization: Bearer <token>
 
 返回 `{"sms": {...}}`。文本经 UCS2 编码（中文可用）；单条 ≤ 70 字符（AT 文本模式限制）。
 
+### DELETE /api/v1/sms/{id} → `{"ok":true}`
+
+删除一条短信（同时删除模块内记录，AT 后端 `AT+CMGD=<idx>`；E5 调用 `e5-sms delete <id>`，固件不支持时返回 `502` 并带出服务回复）。不存在返回 `404`。
+
+### GET /api/v1/region?number=+8613800138000 → `{"number":"...","region":"北京市"}`
+
+离线号码归属地（内置 libphonenumber + ls0f/phone 数据集，`internal/region/zh86.txt.gz`，约 25 万前缀）。未收录返回 `region:""`。支持本地号、`+86`/`86` 国际格式与 `0` 长途前缀。
+
+### 超时「状态未确认」
+
+`dial`、`POST /sms`、`DELETE /sms/{id}`、`call/hold`、`call/resume` 在基带命令超时（deadline/timeout）时返回：
+
+```json
+HTTP 504 {"error":"拨号结果未确认，请先查看通话状态，不要重复拨号","code":"unconfirmed"}
+```
+
+客户端应刷新状态确认结果，不要直接重发。
+
 ### 通话
 
 | 请求 | 说明 |
@@ -97,6 +119,8 @@ Authorization: Bearer <token>
 | `POST /api/v1/call/answer` `{"id":"at-1"}` | 接听来电（`ATA`） |
 | `POST /api/v1/call/hangup` `{"id":"at-1"}` | 挂断（`ATH`），同时关闭该通话的音频会话 |
 | `POST /api/v1/call/dtmf` `{"id":"call-1","digit":"5"}` | 通话中按键音（IVR 菜单/客服电话）：`digit` 为 `0-9*#` 单个字符。e5 后端执行 `mmcli -o <call> --send-dtmf=<digit>`；通话未接通返回 `409`，已结束返回 `409 {"error":"通话已结束"}` |
+| `POST /api/v1/call/hold` `{"id":"at-1"}` | 保持当前通话，状态变为 `held`。AT：`AT+CHLD=2`；E5：`mmcli -o <call> --hold`，不支持时回退 `mmcli -m any --command=AT+CHLD=2`。非 `active` 返回 `409` |
+| `POST /api/v1/call/resume` `{"id":"at-1"}` | 恢复保持中的通话，状态回到 `active`。AT：`AT+CHLD=1`；E5：`--resume` / `AT+CHLD=1`。非 `held` 返回 `409` |
 | `GET /api/v1/calls` | `{"calls":[...]}` 活动通话 |
 
 ### 客户端管理
@@ -106,7 +130,7 @@ Authorization: Bearer <token>
 
 ### 诊断
 
-`GET /api/v1/diag` → `{"now":"...","count":N,"lines":["HH:MM:SS.mmm …"]}`，返回最近 800 条内存日志：`call.update`/`sms.new` 事件、SSE 连接开关、各客户端的 `status` 轮询、`dial/answer/hangup/dtmf` 结果与配对。用于排查「来电不响」：可判断设备是否发出 `ringing` 事件、App 是否还在轮询/保持 SSE。
+`GET /api/v1/diag` → `{"now":"...","count":N,"lines":["HH:MM:SS.mmm …"]}`，返回最近 800 条内存日志：`call.update`/`sms.new` 事件、SSE 连接开关、`dial/answer/hangup/dtmf/hold/resume`、短信发送/删除结果与配对。空闲 `status` 轮询不再记录（仅通话进行中或基带报错时记一行），避免把 800 行环形缓冲刷满。用于排查「来电不响」：可判断设备是否发出 `ringing` 事件、App 是否还在轮询/保持 SSE。
 
 > 挂断/接听是幂等的：对已结束的通话调用 `hangup` 返回 `200 {"ok":true}`；`answer` 对已结束的通话返回 `502 {"error":"通话已结束"}`，对已接通通话返回成功。
 
@@ -179,6 +203,8 @@ relay 只验证设备身份（`SIMGATE/1` 首行）；应用的用户鉴权仍�
 | 发送短信 | `AT+CMGS="<num>"` → 等待 `>` → UCS2 hex + `\x1A` → 等待 `OK`/`+CMGS:` |
 | 通话状态 | `AT+CLCC`（每 2 秒轮询） |
 | 拨号 / 接听 / 挂断 | `ATD<num>;` / `ATA` / `ATH` |
+| 通话保持 / 恢复 | `AT+CHLD=2` / `AT+CHLD=1` |
+| 删除短信 | `AT+CMGD=<idx>`（`at-<idx>` 记录） |
 | 状态 | `AT+CSQ`、`AT+CREG?`、`AT+COPS?`、`AT+CGMM`、`AT+CGSN` |
 
 SCTS 时间戳按 GSM 格式 `yy/MM/dd,hh:mm:ss±zz` 解析，`zz` 为 15 分钟单位。

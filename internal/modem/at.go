@@ -375,6 +375,24 @@ func (a *AT) SendDTMF(ctx context.Context, id, digit string) error {
 	return err
 }
 
+// Hold parks the active call (3GPP AT+CHLD=2).
+func (a *AT) Hold(ctx context.Context, id string) error {
+	if _, err := a.p.roundTrip("AT+CHLD=2", 5*time.Second, "OK"); err != nil {
+		return fmt.Errorf("at: hold: %w", err)
+	}
+	go func() { time.Sleep(300 * time.Millisecond); a.pollCalls() }()
+	return nil
+}
+
+// Resume retrieves the held call (3GPP AT+CHLD=1).
+func (a *AT) Resume(ctx context.Context, id string) error {
+	if _, err := a.p.roundTrip("AT+CHLD=1", 5*time.Second, "OK"); err != nil {
+		return fmt.Errorf("at: resume: %w", err)
+	}
+	go func() { time.Sleep(300 * time.Millisecond); a.pollCalls() }()
+	return nil
+}
+
 // ---------------------------------------------------------------- SMS
 
 func (a *AT) ListSMS(ctx context.Context) ([]SMS, error) {
@@ -442,6 +460,34 @@ func (a *AT) SendSMS(ctx context.Context, to, text string) (SMS, error) {
 	a.mu.Unlock()
 	a.emit(Event{Type: "sms.new", SMS: &s})
 	return s, nil
+}
+
+// DeleteSMS removes a message: module-side records ("at-<idx>") go through
+// AT+CMGD, locally synthesised records ("local-…") only leave the cache.
+func (a *AT) DeleteSMS(ctx context.Context, id string) error {
+	if strings.HasPrefix(id, "at-") {
+		idx := strings.TrimPrefix(id, "at-")
+		if idx == "" || strings.IndexFunc(idx, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+			return errors.New("at: invalid sms id")
+		}
+		if _, err := a.p.roundTrip("AT+CMGD="+idx, 10*time.Second, "OK"); err != nil {
+			return fmt.Errorf("at: delete sms: %w", err)
+		}
+	}
+	a.mu.Lock()
+	removed := false
+	for i, s := range a.sms {
+		if s.ID == id {
+			a.sms = append(a.sms[:i], a.sms[i+1:]...)
+			removed = true
+			break
+		}
+	}
+	a.mu.Unlock()
+	if !removed {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // parseCMGL parses the response of AT+CMGL="ALL" in text mode.

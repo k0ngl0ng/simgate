@@ -42,6 +42,17 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     /// Ring buffer of the last ~80 audio setup/stream events, shown in
     /// Settings → 通话音频 so a failed call can be diagnosed on-device.
     @Published private(set) var log: [AudioLogEntry] = []
+    // Call recording: downlink PCM (the remote party) written to a WAV file
+    // under Documents/Recordings, exportable via the share sheet.
+    @Published var isRecording = false
+    @Published var recordingSeconds = 0
+    @Published var lastRecordingURL: URL?
+    @Published var recordingError: String?
+    private let recLock = NSLock()
+    private var recHandle: FileHandle?
+    private var recURL: URL?
+    private var recBytes = 0
+    private var recTimer: Timer?
     private(set) var lastHTTPStatus = 0
     private static let logLimit = 80
 
@@ -496,8 +507,132 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     @MainActor
     private func stopInternal() {
         sessionWanted = false
+        if isRecording { stopRecording() }
         stopStreams()
         stopEngine()
+    }
+
+    // MARK: - Call recording (downlink PCM → 8 kHz mono WAV)
+
+    /// 44-byte PCM WAV header for 8 kHz / 16-bit / mono.
+    private static func wavHeader(dataBytes: Int) -> Data {
+        var d = Data()
+        func u32(_ v: UInt32) {
+            var x = v.littleEndian
+            withUnsafeBytes(of: &x) { d.append(contentsOf: $0) }
+        }
+        func u16(_ v: UInt16) {
+            var x = v.littleEndian
+            withUnsafeBytes(of: &x) { d.append(contentsOf: $0) }
+        }
+        d.append(contentsOf: Array("RIFF".utf8))
+        u32(UInt32(36 + dataBytes))
+        d.append(contentsOf: Array("WAVE".utf8))
+        d.append(contentsOf: Array("fmt ".utf8))
+        u32(16)
+        u16(1)          // PCM
+        u16(1)          // mono
+        u32(8000)       // sample rate
+        u32(16000)      // byte rate = 8000 * 1 * 2
+        u16(2)          // block align
+        u16(16)         // bits per sample
+        d.append(contentsOf: Array("data".utf8))
+        u32(UInt32(dataBytes))
+        return d
+    }
+
+    @MainActor
+    func startRecording() {
+        guard !isRecording else { return }
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            recordingError = "无法访问本机存储"
+            return
+        }
+        let dir = docs.appendingPathComponent("Recordings", isDirectory: true)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.dateFormat = "yyyyMMdd-HHmmss"
+            let url = dir.appendingPathComponent("通话录音-\(f.string(from: Date())).wav")
+            fm.createFile(atPath: url.path, contents: nil)
+            let h = try FileHandle(forWritingTo: url)
+            try h.write(contentsOf: Self.wavHeader(dataBytes: 0))
+            recLock.lock()
+            recHandle = h
+            recURL = url
+            recBytes = 0
+            recLock.unlock()
+            lastRecordingURL = nil
+            recordingSeconds = 0
+            recordingError = nil
+            isRecording = true
+            note("record start \(url.lastPathComponent)")
+            recTimer?.invalidate()
+            recTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                self.recLock.lock()
+                let b = self.recBytes
+                self.recLock.unlock()
+                let s = b / 16000
+                if self.recordingSeconds != s { self.recordingSeconds = s }
+            }
+        } catch {
+            recordingError = "录音启动失败：\(Self.describe(error))"
+        }
+    }
+
+    @MainActor
+    func stopRecording() {
+        recTimer?.invalidate()
+        recTimer = nil
+        recLock.lock()
+        let h = recHandle
+        let url = recURL
+        let bytes = recBytes
+        recHandle = nil
+        recURL = nil
+        recBytes = 0
+        recLock.unlock()
+        guard let h else {
+            isRecording = false
+            return
+        }
+        do {
+            try h.seek(toOffset: 0)
+            try h.write(contentsOf: Self.wavHeader(dataBytes: bytes))
+            try h.close()
+        } catch {
+            recordingError = "录音保存失败：\(Self.describe(error))"
+        }
+        isRecording = false
+        if bytes > 0, let url {
+            lastRecordingURL = url
+            note("record saved \(url.lastPathComponent) \(bytes / 16000)s")
+        } else if let url {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    @MainActor
+    func toggleRecording() {
+        if isRecording { stopRecording() } else { startRecording() }
+    }
+
+    /// Called on the downlink queue with raw 8 kHz S16LE bytes.
+    private func appendRecording(_ data: Data) {
+        guard !data.isEmpty else { return }
+        recLock.lock()
+        if let h = recHandle {
+            do {
+                try h.write(contentsOf: data)
+                recBytes += data.count
+            } catch {
+                recHandle = nil
+            }
+        }
+        recLock.unlock()
     }
 
     // MARK: - User controls
@@ -903,6 +1038,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         let frames = usable / 2
         pendingDownFrames += frames
         downLock.unlock()
+
+        // Tap the raw downlink for call recording while the player path runs.
+        appendRecording(Data(chunk))
 
         if first { noteAsync("first downlink chunk \(data.count)B") }
         if let statLine { noteAsync(statLine) }

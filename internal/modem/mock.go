@@ -90,6 +90,26 @@ func (m *Mock) SendSMS(ctx context.Context, to, text string) (SMS, error) {
 	return s, nil
 }
 
+// DeleteSMS removes a message from the in-memory store.
+func (m *Mock) DeleteSMS(ctx context.Context, id string) error {
+	m.mu.Lock()
+	idx := -1
+	for i, s := range m.sms {
+		if s.ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		m.mu.Unlock()
+		return ErrNotFound
+	}
+	m.sms = append(m.sms[:idx], m.sms[idx+1:]...)
+	m.mu.Unlock()
+	m.emit(Event{Type: "sms.deleted", SMS: &SMS{ID: id}})
+	return nil
+}
+
 // InjectIncomingSMS simulates an inbound message (tests / demo helper).
 func (m *Mock) InjectIncomingSMS(from, text string) SMS {
 	m.mu.Lock()
@@ -178,6 +198,31 @@ func (m *Mock) Hangup(ctx context.Context, id string) error {
 		return ErrNotFound
 	}
 	c.State = "ended"
+	cp := *c
+	m.mu.Unlock()
+	m.emit(Event{Type: "call.update", Call: &cp})
+	return nil
+}
+
+// Hold parks an active mock call.
+func (m *Mock) Hold(ctx context.Context, id string) error { return m.moveCall(id, "active", "held") }
+
+// Resume brings a held mock call back to active.
+func (m *Mock) Resume(ctx context.Context, id string) error { return m.moveCall(id, "held", "active") }
+
+func (m *Mock) moveCall(id, from, to string) error {
+	m.mu.Lock()
+	c := m.calls[id]
+	if c == nil || c.State == "ended" {
+		m.mu.Unlock()
+		return ErrNotFound
+	}
+	if c.State != from {
+		state := c.State
+		m.mu.Unlock()
+		return fmt.Errorf("mock: call is %s", state)
+	}
+	c.State = to
 	cp := *c
 	m.mu.Unlock()
 	m.emit(Event{Type: "call.update", Call: &cp})

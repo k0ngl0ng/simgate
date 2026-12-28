@@ -169,6 +169,13 @@ struct CallScreen: View {
                 .lineLimit(1)
                 .padding(.horizontal, 24)
 
+            if !model.regionLabel(for: call.number).isEmpty {
+                Text(model.regionLabel(for: call.number))
+                    .font(.system(size: 13))
+                    .foregroundColor(.white.opacity(0.55))
+                    .padding(.top, 2)
+            }
+
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 VStack(spacing: 5) {
                     Text(stateTitle(call))
@@ -178,6 +185,17 @@ struct CallScreen: View {
                         Text(timerText(call, now: context.date))
                             .font(.system(size: 15, weight: .medium, design: .monospaced))
                             .foregroundColor(.white.opacity(0.68))
+                    }
+                    if model.callAudio.isRecording {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 8, height: 8)
+                            Text("正在录音 \(DateFmt.clock(model.callAudio.recordingSeconds)) · 仅录制对方声音")
+                                .font(.system(size: 12))
+                                .foregroundColor(.white.opacity(0.75))
+                        }
+                        .padding(.top, 3)
                     }
                 }
                 .padding(.top, 8)
@@ -222,28 +240,63 @@ struct CallScreen: View {
     // MARK: - Controls
 
     private func controls(for call: Call) -> some View {
-        HStack(spacing: 44) {
-            controlButton(icon: model.callAudio.isMuted ? "mic.slash.fill" : "mic.fill",
-                          title: "静音",
-                          active: model.callAudio.isMuted) {
-                model.toggleMute()
-            }
-            controlButton(icon: "circle.grid.3x3.fill",
-                          title: "键盘",
-                          active: false,
-                          enabled: call.state == "active") {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    keypadVisible = true
-                    dtmfDigits = ""
-                    model.dtmfError = nil
+        let columns = [
+            GridItem(.flexible(), spacing: 12),
+            GridItem(.flexible(), spacing: 12),
+            GridItem(.flexible(), spacing: 12),
+        ]
+        return VStack(spacing: 14) {
+            LazyVGrid(columns: columns, spacing: 16) {
+                controlButton(icon: model.callAudio.isMuted ? "mic.slash.fill" : "mic.fill",
+                              title: "静音",
+                              active: model.callAudio.isMuted) {
+                    model.toggleMute()
+                }
+                controlButton(icon: "circle.grid.3x3.fill",
+                              title: "键盘",
+                              active: false,
+                              enabled: call.state == "active") {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        keypadVisible = true
+                        dtmfDigits = ""
+                        model.dtmfError = nil
+                    }
+                }
+                controlButton(icon: model.callAudio.speakerOn ? "speaker.wave.2.fill" : "speaker.wave.2",
+                              title: "免提",
+                              active: model.callAudio.speakerOn) {
+                    model.toggleSpeaker()
+                }
+                if model.info?.features?.hold ?? true {
+                    controlButton(icon: call.state == "held" ? "play.fill" : "pause.fill",
+                                  title: call.state == "held" ? "恢复" : "保持",
+                                  active: call.state == "held",
+                                  enabled: call.state == "active" || call.state == "held") {
+                        model.toggleHold(call.id)
+                    }
+                }
+                controlButton(icon: model.callAudio.isRecording ? "stop.circle.fill" : "record.circle",
+                              title: model.callAudio.isRecording ? "停止录音" : "录音",
+                              active: model.callAudio.isRecording,
+                              enabled: call.state == "active") {
+                    model.toggleRecording()
                 }
             }
-            controlButton(icon: model.callAudio.speakerOn ? "speaker.wave.2.fill" : "speaker.wave.2",
-                          title: "免提",
-                          active: model.callAudio.speakerOn) {
-                model.toggleSpeaker()
+            if !model.callAudio.isRecording, let url = model.callAudio.lastRecordingURL {
+                ShareLink(item: url) {
+                    Label("导出录音", systemImage: "square.and.arrow.up")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.white.opacity(0.85))
+                }
+            }
+            if let err = model.callAudio.recordingError, !err.isEmpty {
+                Text(err)
+                    .font(.system(size: 12))
+                    .foregroundColor(Color(red: 1.0, green: 0.82, blue: 0.35))
+                    .multilineTextAlignment(.center)
             }
         }
+        .onAppear { model.loadRegion(for: call.number) }
     }
 
     private func controlButton(icon: String,

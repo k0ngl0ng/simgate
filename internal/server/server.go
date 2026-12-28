@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"simgate/internal/modem"
+	"simgate/internal/region"
 	"simgate/internal/webui"
 )
 
@@ -269,10 +270,14 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/status", s.auth(s.handleStatus))
 	s.mux.HandleFunc("GET /api/v1/sms", s.auth(s.handleSMSList))
 	s.mux.HandleFunc("POST /api/v1/sms", s.auth(s.handleSMSSend))
+	s.mux.HandleFunc("DELETE /api/v1/sms/{id}", s.auth(s.handleSMSDelete))
+	s.mux.HandleFunc("GET /api/v1/region", s.auth(s.handleRegion))
 	s.mux.HandleFunc("GET /api/v1/calls", s.auth(s.handleCalls))
 	s.mux.HandleFunc("POST /api/v1/call/dial", s.auth(s.handleDial))
 	s.mux.HandleFunc("POST /api/v1/call/answer", s.auth(s.handleAnswer))
 	s.mux.HandleFunc("POST /api/v1/call/hangup", s.auth(s.handleHangup))
+	s.mux.HandleFunc("POST /api/v1/call/hold", s.auth(s.handleHold))
+	s.mux.HandleFunc("POST /api/v1/call/resume", s.auth(s.handleResume))
 	s.mux.HandleFunc("POST /api/v1/call/dtmf", s.auth(s.handleDTMF))
 	s.mux.HandleFunc("GET /api/v1/events", s.auth(s.handleEvents))
 	s.mux.HandleFunc("GET /api/v1/audio/out", s.auth(s.handleAudioOut))
@@ -443,6 +448,17 @@ func (s *Server) fanout() {
 			select {
 			case ch <- ev:
 			default:
+				// Slow subscriber (relay path): drop the oldest queued event
+				// and enqueue this one instead of silently losing the newest
+				// state transition (e.g. call ended).
+				select {
+				case <-ch:
+				default:
+				}
+				select {
+				case ch <- ev:
+				default:
+				}
 			}
 		}
 		s.subMu.Unlock()
@@ -516,6 +532,25 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
 }
 
+// writeUnconfirmed reports that a modem command timed out, so the caller must
+// refresh state before deciding whether to retry (never blindly resend).
+func writeUnconfirmed(w http.ResponseWriter, msg string) {
+	writeJSON(w, http.StatusGatewayTimeout, map[string]string{"error": msg, "code": "unconfirmed"})
+}
+
+// isUnconfirmed recognises timeout-shaped errors from the backends.
+func isUnconfirmed(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "timeout") || strings.Contains(msg, "timed out") ||
+		strings.Contains(msg, "deadline exceeded")
+}
+
 func decodeJSON(r *http.Request, v any) error {
 	ct := r.Header.Get("Content-Type")
 	if !strings.Contains(ct, "application/json") {
@@ -547,6 +582,11 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"paired":    s.HasClients(),
 		"audio":     s.audioAvailable(),
 		"https":     s.httpsPort(),
+		"features": map[string]bool{
+			"hold":       true,
+			"sms_delete": true,
+			"region":     true,
+		},
 	})
 }
 
@@ -603,7 +643,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, c *Client)
 	if pc, err := readPairCode(s.cfg.PairFile); err == nil && pc.Code != "" && time.Now().Unix() <= pc.Expires {
 		pairOpen = true
 	}
-	s.diagf("status by %s calls=%d", c.Name, len(calls))
+	// Do not log idle status polls: with 2 s app polling the 800-line ring
+	// filled in minutes and pushed real call/audio events out. Only calls in
+	// progress or modem errors are worth a line.
+	if len(calls) > 0 || st.Error != "" {
+		s.diagf("status by %s calls=%d err=%q", c.Name, len(calls), st.Error)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"modem":     st,
 		"calls":     calls,
@@ -640,10 +685,51 @@ func (s *Server) handleSMSSend(w http.ResponseWriter, r *http.Request, c *Client
 	}
 	sms, err := s.modem.SendSMS(r.Context(), req.To, req.Text)
 	if err != nil {
+		s.diagf("sms to %s by %s FAILED: %v", req.To, c.Name, err)
+		if isUnconfirmed(err) {
+			writeUnconfirmed(w, "发送结果未确认，请先核对收件情况，不要直接重发")
+			return
+		}
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	s.diagf("sms to %s by %s -> %s", req.To, c.Name, sms.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"sms": sms})
+}
+
+func (s *Server) handleSMSDelete(w http.ResponseWriter, r *http.Request, c *Client) {
+	id := r.PathValue("id")
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "需要短信 id")
+		return
+	}
+	err := s.modem.DeleteSMS(r.Context(), id)
+	if err != nil {
+		s.diagf("sms delete %s by %s FAILED: %v", id, c.Name, err)
+		switch {
+		case errors.Is(err, modem.ErrNotFound):
+			writeErr(w, http.StatusNotFound, "短信不存在")
+		case errors.Is(err, modem.ErrUnsupported):
+			writeErr(w, http.StatusNotImplemented, "此模块不支持删除短信")
+		case isUnconfirmed(err):
+			writeUnconfirmed(w, "删除结果未确认，请刷新核对，不要立即重复删除")
+		default:
+			writeErr(w, http.StatusBadGateway, err.Error())
+		}
+		return
+	}
+	s.diagf("sms delete %s by %s ok", id, c.Name)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleRegion looks up the offline Chinese region table for a number.
+func (s *Server) handleRegion(w http.ResponseWriter, r *http.Request, c *Client) {
+	num := strings.TrimSpace(r.URL.Query().Get("number"))
+	if num == "" {
+		writeErr(w, http.StatusBadRequest, "需要 number 参数")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"number": num, "region": region.Lookup(num)})
 }
 
 func (s *Server) handleCalls(w http.ResponseWriter, r *http.Request, c *Client) {
@@ -669,6 +755,10 @@ func (s *Server) handleDial(w http.ResponseWriter, r *http.Request, c *Client) {
 	call, err := s.modem.Dial(r.Context(), req.Number)
 	if err != nil {
 		s.diagf("dial %s by %s FAILED: %v", req.Number, c.Name, err)
+		if isUnconfirmed(err) {
+			writeUnconfirmed(w, "拨号结果未确认，请先查看通话状态，不要重复拨号")
+			return
+		}
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -708,6 +798,49 @@ func (s *Server) handleHangup(w http.ResponseWriter, r *http.Request, c *Client)
 	}
 	s.closeAudio(req.ID)
 	s.diagf("hangup %s by %s ok", req.ID, c.Name)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleHold / handleResume park and retrieve the active call (call hold).
+func (s *Server) handleHold(w http.ResponseWriter, r *http.Request, c *Client) {
+	s.callHoldAction(w, r, c, true)
+}
+func (s *Server) handleResume(w http.ResponseWriter, r *http.Request, c *Client) {
+	s.callHoldAction(w, r, c, false)
+}
+
+func (s *Server) callHoldAction(w http.ResponseWriter, r *http.Request, c *Client, hold bool) {
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.ID == "" {
+		writeErr(w, http.StatusBadRequest, "需要通话 id")
+		return
+	}
+	verb := "resume"
+	var err error
+	if hold {
+		verb = "hold"
+		err = s.modem.Hold(r.Context(), req.ID)
+	} else {
+		err = s.modem.Resume(r.Context(), req.ID)
+	}
+	if err != nil {
+		s.diagf("%s %s by %s FAILED: %v", verb, req.ID, c.Name, err)
+		msg := err.Error()
+		switch {
+		case errors.Is(err, modem.ErrNotFound) || errors.Is(err, modem.ErrUnsupported) ||
+			strings.Contains(msg, "通话已结束") || strings.Contains(msg, "未接通") ||
+			strings.Contains(msg, "not active") || strings.Contains(msg, "call is"):
+			writeErr(w, http.StatusConflict, msg)
+		case isUnconfirmed(err):
+			writeUnconfirmed(w, "操作结果未确认，请先查看通话状态，不要重复操作")
+		default:
+			writeErr(w, http.StatusBadGateway, msg)
+		}
+		return
+	}
+	s.diagf("%s %s by %s ok", verb, req.ID, c.Name)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -785,7 +918,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, c *Client)
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch := make(chan modem.Event, 32)
+	ch := make(chan modem.Event, 64)
 	s.subMu.Lock()
 	s.subSeq++
 	id := s.subSeq

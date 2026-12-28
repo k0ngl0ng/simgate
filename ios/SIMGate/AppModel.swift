@@ -50,6 +50,13 @@ final class AppModel: ObservableObject {
     /// app relies on the SSE event stream; while a call is live it polls at
     /// 1 s. Off keeps the original fixed 2 s fallback polling.
     @Published var batterySaver = false
+    /// Auto-reconnect after the event stream drops: the offline banner shows
+    /// a countdown and lets the user pause/resume or retry immediately.
+    @Published var autoReconnect = true
+    @Published var reconnectSeconds = 0
+    /// Cached offline region labels keyed by normalized number.
+    @Published var regionCache: [String: String] = [:]
+    private var regionRequested: Set<String> = []
     /// Selected incoming-call ringtone and alert notification tone (raw
     /// values of `Ringtone` / `NotificationTone`).
     @Published var ringtone = Ringtone.classic.rawValue
@@ -402,6 +409,7 @@ final class AppModel: ObservableObject {
                 for try await ev in api.events() {
                     if Task.isCancelled { return }
                     connection = .online
+                    reconnectSeconds = 0
                     handleEvent(ev)
                 }
             } catch {
@@ -411,8 +419,41 @@ final class AppModel: ObservableObject {
             if !connection.isOffline {
                 connection = .offline(reason)
             }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            // Visible reconnect countdown; while paused the loop idles until
+            // the user resumes or taps "立即重连".
+            var wait = 2
+            while !Task.isCancelled {
+                if !autoReconnect {
+                    if reconnectSeconds != 0 { reconnectSeconds = 0 }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
+                }
+                reconnectSeconds = wait
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                wait -= 1
+                if wait <= 0 { break }
+            }
         }
+    }
+
+    /// Pause / resume automatic reconnection after a drop.
+    func setAutoReconnect(_ on: Bool) {
+        autoReconnect = on
+        if on {
+            reconnectSeconds = 2
+            restartEventStream()
+        }
+    }
+
+    /// Manual "立即重连": restart the event stream and refresh everything.
+    func reconnectNow() {
+        restartEventStream()
+        Task { await refreshAll() }
+    }
+
+    private func restartEventStream() {
+        eventsTask?.cancel()
+        eventsTask = Task { [weak self] in await self?.eventLoop() }
     }
 
     private func pollLoop() async {
@@ -636,6 +677,51 @@ final class AppModel: ObservableObject {
         guard let api else { throw APIError(message: "尚未配对", status: 0) }
         let m = try await api.sendSMS(to: peer, text: text)
         if let m { mergeSingleSMS(m) }
+    }
+
+    /// Delete one SMS on the device (and locally). Failures surface through
+    /// `lastError`; an "unconfirmed" timeout refreshes the list instead of
+    /// inviting an immediate retry.
+    func deleteSMS(_ id: String) {
+        guard let api else { return }
+        Task {
+            do {
+                try await api.deleteSMS(id: id)
+                self.sms.removeAll { $0.id == id }
+                self.knownSMSIDs.remove(id)
+                self.recomputeBadge()
+            } catch let e as APIError {
+                if e.code == "unconfirmed" {
+                    self.lastError = e.message
+                    await self.refreshSMS()
+                } else {
+                    self.lastError = "删除失败：\(e.message)"
+                }
+            } catch {
+                self.lastError = "删除失败：\(Self.shortError(error))"
+            }
+        }
+    }
+
+    // MARK: - Offline region lookup
+
+    /// Cached region label for a number ("" until loaded).
+    func regionLabel(for number: String) -> String {
+        regionCache[Self.normalizedDialNumber(number)] ?? ""
+    }
+
+    /// Fetch the region label once per number when the device supports it.
+    func loadRegion(for number: String) {
+        let key = Self.normalizedDialNumber(number)
+        guard !key.isEmpty, !regionRequested.contains(key) else { return }
+        guard info?.features?.region ?? true else { return }
+        guard let api else { return }
+        regionRequested.insert(key)
+        Task {
+            if let r = try? await api.region(number: key), !r.isEmpty {
+                self.regionCache[key] = r
+            }
+        }
     }
 
     // MARK: - Events
@@ -1077,6 +1163,35 @@ final class AppModel: ObservableObject {
         callAudio.setSpeaker(!callAudio.speakerOn)
     }
 
+    /// Start/stop recording the downlink (remote party) of the current call.
+    func toggleRecording() {
+        callAudio.toggleRecording()
+    }
+
+    /// Hold the active call or resume a held one. The server answers with a
+    /// conflict when the call is no longer in the expected state, so the UI
+    /// refreshes either way.
+    func toggleHold(_ callID: String) {
+        guard let api else { return }
+        let current = calls.first(where: { $0.id == callID }) ?? callInfoMap[callID]
+        let hold = current?.state != "held"
+        Task {
+            do {
+                if hold {
+                    try await api.hold(id: callID)
+                } else {
+                    try await api.resume(id: callID)
+                }
+                await self.refreshStatus()
+            } catch let e as APIError {
+                self.lastError = e.code == "unconfirmed" ? e.message : "保持失败：\(e.message)"
+                await self.refreshStatus()
+            } catch {
+                self.lastError = "保持失败：\(Self.shortError(error))"
+            }
+        }
+    }
+
     /// Send one DTMF tone to the device for the active call.
     func sendDTMF(_ digit: String, callID: String) {
         guard let api else { return }
@@ -1130,6 +1245,10 @@ final class AppModel: ObservableObject {
                     self.calls.append(c)
                     self.applyCalls(self.calls)
                 }
+            } catch let e as APIError where e.code == "unconfirmed" {
+                // The modem may have dialed; check state before retrying.
+                self.lastError = e.message
+                await self.refreshStatus()
             } catch {
                 self.lastError = "拨号失败：\(Self.shortError(error))"
             }
@@ -1319,6 +1438,9 @@ final class AppModel: ObservableObject {
         knownSMSIDs = []
         smsInitialized = false
         connection = .connecting
+        reconnectSeconds = 0
+        regionCache = [:]
+        regionRequested = []
         history = []
         saveHistory()
         // Fresh pairing: start unread tracking from scratch.

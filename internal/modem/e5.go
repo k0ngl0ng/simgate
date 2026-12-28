@@ -373,6 +373,25 @@ func (e *E5) SendSMS(ctx context.Context, to, text string) (SMS, error) {
 	return SMS{ID: r.ID.String(), Dir: "out", Peer: to, Text: text, TS: time.Now(), Read: true, Status: "sent"}, nil
 }
 
+// DeleteSMS asks the vendor SMS service to remove a stored record. The E5
+// service ships `list`/`send`; `delete` is attempted and any unsupported-CLI
+// reply is surfaced verbatim so the UI can say the module refused.
+func (e *E5) DeleteSMS(ctx context.Context, id string) error {
+	if id == "" || strings.IndexFunc(id, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+		return errors.New("invalid sms id")
+	}
+	ctx, cancel := detach(ctx, 15*time.Second)
+	defer cancel()
+	out, err := runCmd(ctx, e5SMSBin, "delete", id)
+	if err != nil {
+		if msg := strings.TrimSpace(out); msg != "" {
+			return fmt.Errorf("e5-sms delete: %s", msg)
+		}
+		return fmt.Errorf("e5-sms delete: %w", err)
+	}
+	return nil
+}
+
 // ---------------------------------------------------------------- calls
 
 func strVal(v any) string {
@@ -713,6 +732,49 @@ func (e *E5) Hangup(ctx context.Context, id string) error {
 	e.mu.Lock()
 	e.deadCalls[path] = true
 	e.mu.Unlock()
+	return nil
+}
+
+// Hold parks the active call; Resume brings it back.
+func (e *E5) Hold(ctx context.Context, id string) error   { return e.holdResume(ctx, id, true) }
+func (e *E5) Resume(ctx context.Context, id string) error { return e.holdResume(ctx, id, false) }
+
+func (e *E5) holdResume(ctx context.Context, id string, hold bool) error {
+	ctx, cancel := detach(ctx, 20*time.Second)
+	defer cancel()
+	cid, ok := e5CallID(id)
+	if !ok {
+		return errors.New("invalid call ID")
+	}
+	path := e5CallPrefix + cid
+	if c, gone, alive := e.queryCall(ctx, path); gone {
+		e.mu.Lock()
+		e.deadCalls[path] = true
+		e.mu.Unlock()
+		return errors.New("通话已结束")
+	} else if alive && c.State != "active" && c.State != "held" {
+		return errors.New("通话未接通，无法保持")
+	}
+	action, chld := "--resume", "AT+CHLD=1"
+	if hold {
+		action, chld = "--hold", "AT+CHLD=2"
+	}
+	if _, err := e.mm(ctx, "--timeout=10", "-o", path, action); err == nil {
+		return nil
+	}
+	// Firmware mmcli builds without --hold/--resume fall back to the 3GPP
+	// call-hold supplementary service through the generic AT bridge.
+	if out, err := e.mm(ctx, "--timeout=10", "-m", "any", "--command="+chld); err != nil {
+		if c, gone, alive := e.queryCall(ctx, path); gone {
+			e.mu.Lock()
+			e.deadCalls[path] = true
+			e.mu.Unlock()
+			return errors.New("通话已结束")
+		} else if alive && c.State == map[bool]string{true: "held", false: "active"}[hold] {
+			return nil
+		}
+		return fmt.Errorf("hold call: %w (%s)", err, strings.TrimSpace(out))
+	}
 	return nil
 }
 

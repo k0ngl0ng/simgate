@@ -2,6 +2,17 @@ import Foundation
 
 // MARK: - API models (mirror simgated's JSON)
 
+struct DeviceFeatures: Codable, Equatable {
+    var hold: Bool?
+    var smsDelete: Bool?
+    var region: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case hold, region
+        case smsDelete = "sms_delete"
+    }
+}
+
 struct DeviceInfo: Codable, Equatable {
     var product: String?
     var version: String?
@@ -11,9 +22,10 @@ struct DeviceInfo: Codable, Equatable {
     var paired: Bool?
     var audio: Bool?
     var https: String?
+    var features: DeviceFeatures?
 
     enum CodingKeys: String, CodingKey {
-        case product, version, name, backend, paired, audio, https
+        case product, version, name, backend, paired, audio, https, features
         case deviceID = "device_id"
     }
 }
@@ -99,7 +111,15 @@ struct PairResponse: Codable {
     }
 }
 
-struct ErrorResponse: Codable { var error: String? }
+struct ErrorResponse: Codable {
+    var error: String?
+    var code: String?
+}
+
+struct RegionResponse: Codable {
+    var number: String?
+    var region: String?
+}
 
 struct EventPayload: Codable {
     var type: String
