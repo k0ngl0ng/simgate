@@ -92,3 +92,16 @@
 - 版本：iOS `MARKETING_VERSION` 0.9.2（设备端仍 0.9.1，无改动）；产物 `SIMGate-0.9.2-build37.ipa`（1,448,160 B，md5 `e049214c642720e5125faff62430d255`）。
 - 验证：Actions run 37 构建 success（xcode-27）；IPA Info.plist 校验 `CFBundleShortVersionString=0.9.2`、`CFBundleVersion=37`、`DTSDKName=iphoneos27.1`、方向数组含横屏。
 - 待实机：Duo 内屏全屏/侧边栏、合上外屏与横放（拨号键盘、通话页）、分屏/帐篷姿态；普通 iPhone 回归（外屏布局不应变化）。
+
+## 11. v0.9.3（build 39，仅 iOS）：来电接听后无音频修复 + 音频日志增强
+
+- 现象（2026-12-28 15:03，call 155，iPhone 17e 接听，两台手机均为 build 37）：来电接通后无音频；设备 `/diag` `audio: []`，整个通话期间没有任何 `/audio/out`、`/audio/in` 请求；手机端音频日志在 15:04:12–15:04:22 每 0.5 s 循环 `engine stopped before streaming` / `recover engine` / `speaker off [recover]`，`streaming=0`，未经过下行 GET。
+- 根因（按代码路径推断，待 build 39 日志确认）：来电时 App 在后台 → 上报 CallKit；随后 App 到前台，用户点应用内「接听」。这张 CallKit 通话仍是 pending（系统界面从未接听），不会触发 `didActivate`；`CallAudio.start` 等 2.5 s 超时后自行 `setActive(true)`，被系统以 OSStatus 560557684 `!int` 拒绝 → 还没走到 `startDownlink` 就失败，AppModel 12 s 内反复重试；`sessionWanted` 期间恢复定时器不停重建引擎，`stopEngine` 又 `setActive(false)` 与 CallKit 争抢会话，形成日志中的循环。
+- 修复：
+  - `CallKitBridge`：新增 `systemAnsweredUUIDs`（仅在 `CXAnswerCallAction` 记入）、`isSystemAnswered(callID:)`、`managesAnyCall`、`endPendingCallForInAppAnswer(callID:)`（结束挂起上报并返回是否结束）。
+  - `AppModel.answer`：应用内接听前调用 `endPendingCallForInAppAnswer`，结束悬挂的 CallKit 上报；`ensureAudio` 增加 `ensureAudio call=…`、`start returned: streaming/http/err` 诊断行。
+  - `CallAudio.start`：仅当 `isManaging && isSystemAnswered` 才等待 CallKit 激活；若 CallKit 仍管理但非系统接听，结束上报并由 App 激活会话；`stopEngine()` 在 CallKit 仍管理任何通话时不再 `setActive(false)`。
+  - 诊断：日志保留 200 条；设置 → 通话音频显示全部日志并加「复制全部日志」按钮。
+- 版本：iOS `MARKETING_VERSION=0.9.3`（设备端仍 0.9.1 无改动）；提交 `266cd6d`，Actions run 39 首次因 `xcode-27` 排队 15 分钟未分配到运行器被取消（`job was not acquired`），rerun 后 15:26 构建 success；产物 `SIMGate-0.9.3-build39.ipa`（1,450,640 B，md5 `fc1fdd7e56e43c921da5b109e15921d9`，`DTSDKName=iphoneos27.1`、`0.9.3/39`）。
+- 待验证：两台手机覆盖安装 build 39 后重复「后台来电 → 打开 App → 应用内接听」与「锁屏 CallKit 接听」两条路径，确认 `/diag` 出现 `audio/out enc=v2`、`audio/in first POST` 且通话音正常；若仍失败，设置 → 通话音频 → 复制全部日志发回（含 `ensureAudio call=`、`callkit managing/answered`、`FAILED` 行）。
+- 备注：`xcode-27` 是 arm64 运行器，高峰期会排队甚至 15 分钟拿不到机器导致失败，重跑（rerun）通常立即成功。
