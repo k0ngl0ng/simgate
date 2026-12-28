@@ -36,6 +36,9 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     private var connectedUUIDs: Set<UUID> = []
     private var systemAnsweredUUIDs: Set<UUID> = []
     private var audioActive = false
+    /// Incremented on every didActivate; lets CallAudio spot an engine that
+    /// was built before the latest CallKit session (re)configuration.
+    private var activationSeq = 0
 
     private override init() {
         let cfg = CXProviderConfiguration(localizedName: "SIMGate")
@@ -216,6 +219,14 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         return audioActive
     }
 
+    /// Number of CallKit didActivate callbacks so far (diagnostics / engine
+    /// freshness checks).
+    var activationCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return activationSeq
+    }
+
     private func callID(for uuid: UUID) -> String? {
         lock.lock()
         defer { lock.unlock() }
@@ -295,13 +306,23 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
         // CallKit owns activation here: only configure the category/mode
         // (never setActive) and let CallAudio start its engine on this session.
-        try? audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+        // Re-applying setCategory to a session that already carries the voice
+        // category resets the I/O of an AVAudioEngine running on it: the
+        // engine keeps reporting isRunning=true while its input tap goes
+        // silent (observed as micPeak=0 for a whole call). Only set it when
+        // something actually differs.
+        if audioSession.category != .playAndRecord
+            || audioSession.mode != .voiceChat
+            || !audioSession.categoryOptions.contains(.allowBluetooth) {
+            try? audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
+        }
         // Activation resets the output route; re-assert speaker/earpiece.
         if let want = speakerWanted?() {
             try? audioSession.overrideOutputAudioPort(want ? .speaker : .none)
         }
         lock.lock()
         audioActive = true
+        activationSeq += 1
         lock.unlock()
     }
 

@@ -109,6 +109,20 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private var recovering = false
     private var speakerRequestGen = 0
     private var speakerRepairCount = 0
+    // Microphone health (guarded by micLock): when the input tap last fired,
+    // how many callbacks/frames arrived since the last 2 s report, and how
+    // many converts failed. A streaming call with tap=0 means the engine's
+    // input is dead (it kept "running" through a session reconfiguration);
+    // tap>0 with micPeak=0 means the routed microphone itself is silent.
+    private var lastTapAt: Date?
+    private var engineStartedAt: Date?
+    private var tapCallbacks = 0
+    private var tapFrames = 0
+    private var convertErrors = 0
+    private var micRepairAttempts = 0
+    /// CallKit activation count when the current engine was started; an
+    /// engine older than CallKit's latest didActivate gets rebuilt.
+    private var engineActivationSeq = -1
     /// The call audio should be up (between start() and stopInternal()). The
     /// engine watchdog uses this instead of `isStreaming`, because iOS also
     /// stops AVAudioEngine on route/category changes while the downlink is
@@ -186,6 +200,35 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             note("player not playing; play()")
             p.play()
         }
+        // Deaf-engine watchdog: while a call is streaming the input tap must
+        // keep firing. If it has been silent (no callback at all) for 1.5 s
+        // with the engine still reporting running, rebuild the engine; the
+        // output side keeps working in that state, so nothing else notices.
+        if isStreaming {
+            let mic = micTapStall()
+            if mic.stalled && !mic.muted && micRepairAttempts < 2 {
+                micRepairAttempts += 1
+                let c = micTapCounters()
+                note("mic tap stalled \(String(format: "%.1f", mic.since))s while streaming (tap=\(c.0)/\(c.1)f convErr=\(c.2)); rebuilding engine (attempt \(micRepairAttempts))")
+                recoverEngine(reason: "mic tap stalled")
+            }
+        }
+    }
+
+    /// True when the input tap has not delivered anything for > 1.5 s
+    /// (measured from engine start before the first callback arrives).
+    private func micTapStall() -> (stalled: Bool, since: TimeInterval, muted: Bool) {
+        micLock.lock()
+        defer { micLock.unlock() }
+        guard let ref = lastTapAt ?? engineStartedAt else { return (false, 0, mutedFlag) }
+        let since = Date().timeIntervalSince(ref)
+        return (since > 1.5, since, mutedFlag)
+    }
+
+    private func micTapCounters() -> (Int, Int, Int) {
+        micLock.lock()
+        defer { micLock.unlock() }
+        return (tapCallbacks, tapFrames, convertErrors)
     }
 
     @MainActor
@@ -279,7 +322,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         stopStreams()
         generation += 1
         let gen = generation
-        sessionWanted = true
+        micRepairAttempts = 0
         retryAfterResponse = false
         errorText = nil
         lastHTTPStatus = 0
@@ -330,8 +373,22 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             guard gen == generation else { return }
             note("callkit audio active=\(active ? 1 : 0)")
             if !active { callKitManaged = false }
+            // An engine built before CallKit's didActivate ran (for instance
+            // by the watchdog while we were waiting here) survived the
+            // setCategory that didActivate posts, but its I/O is dead: the
+            // player keeps consuming buffers while the input tap never fires
+            // again (micPeak=0 for the whole call). Rebuild on the settled
+            // session.
+            if active, engine != nil,
+               engineActivationSeq < CallKitBridge.shared.activationCount {
+                note("engine predates CallKit activation (seq \(engineActivationSeq) < \(CallKitBridge.shared.activationCount)); rebuilding")
+                teardownEngineOnly()
+            }
         }
         callKitOwned = callKitManaged
+        // Arm the watchdog only now: letting it start an engine while CallKit
+        // is still activating is what produced the deaf-engine state above.
+        sessionWanted = true
 
         do {
             let s = AVAudioSession.sharedInstance()
@@ -425,6 +482,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         // call starts with the previous call's speaker/mute still latched.
         speakerRequestGen += 1
         speakerRepairCount = 0
+        micRepairAttempts = 0
         speakerOn = false
         isMuted = false
         micLock.lock()
@@ -531,6 +589,8 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         inputConverter = nil
         micLock.lock()
         micSamples.removeAll(keepingCapacity: false)
+        lastTapAt = nil
+        engineStartedAt = nil
         micLock.unlock()
     }
 
@@ -924,15 +984,27 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         micLock.lock()
         micSamples.removeAll(keepingCapacity: true)
         micPeak = 0
+        tapCallbacks = 0
+        tapFrames = 0
+        convertErrors = 0
+        lastTapAt = nil
+        engineStartedAt = Date()
         micLock.unlock()
+        engineActivationSeq = CallKitBridge.shared.activationCount
         isRunning = true
-        note("engine started (running=\(engine.isRunning ? 1 : 0) player=\(player.isPlaying ? 1 : 0))")
+        note("engine started (running=\(engine.isRunning ? 1 : 0) player=\(player.isPlaying ? 1 : 0) ckAct=\(engineActivationSeq))")
     }
 
     private func handleInput(_ buffer: AVAudioPCMBuffer) {
         guard let conv = inputConverter else { return }
         let inRate = buffer.format.sampleRate
         guard inRate > 0 else { return }
+        let inFrames = Int(buffer.frameLength)
+        micLock.lock()
+        tapCallbacks += 1
+        tapFrames += inFrames
+        lastTapAt = Date()
+        micLock.unlock()
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 8000.0 / inRate) + 64
         guard capacity > 0, let out = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: capacity) else { return }
 
@@ -947,7 +1019,14 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             status.pointee = .haveData
             return buffer
         }
-        guard out.frameLength > 0, let channels = out.int16ChannelData else { return }
+        guard out.frameLength > 0, let channels = out.int16ChannelData else {
+            if convErr != nil || inFrames > 0 {
+                micLock.lock()
+                convertErrors += 1
+                micLock.unlock()
+            }
+            return
+        }
         let ptr = channels[0]
         let count = Int(out.frameLength)
         var peak: Int32 = 0
@@ -980,12 +1059,15 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         micLock.unlock()
     }
 
-    private func takeMicPeak() -> Int32 {
+    private func takeMicStats() -> (peak: Int32, tap: Int, frames: Int, convErr: Int) {
         micLock.lock()
         defer { micLock.unlock() }
-        let p = micPeak
+        let r = (micPeak, tapCallbacks, tapFrames, convertErrors)
         micPeak = 0
-        return p
+        tapCallbacks = 0
+        tapFrames = 0
+        convertErrors = 0
+        return r
     }
 
     private func mutedSnapshot() -> Bool {
@@ -1300,9 +1382,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
                 }
                 let nowNs = DispatchTime.now().uptimeNanoseconds
                 if nowNs - lastStat >= 2_000_000_000 {
-                    let peak = self.takeMicPeak()
+                    let mic = self.takeMicStats()
                     let muted = self.mutedSnapshot() ? 1 : 0
-                    self.noteAsync("ul ok=\(ok) fail=\(fail) micPeak=\(peak) muted=\(muted)\(lastErr.isEmpty ? "" : " lastErr=\(lastErr)")")
+                    self.noteAsync("ul ok=\(ok) fail=\(fail) micPeak=\(mic.peak) tap=\(mic.tap)/\(mic.frames)f convErr=\(mic.convErr) muted=\(muted)\(lastErr.isEmpty ? "" : " lastErr=\(lastErr)")")
                     lastStat = nowNs
                 }
                 next = next &+ 80_000_000
