@@ -94,6 +94,7 @@ ios/
   - 通话页在高度 < 520 pt 时自动可滚动，避免合上外屏横放时挂断键被裁切；iOS 18+ 标签栏用 `sidebarAdaptable`，宽屏时变为侧边栏，普通 iPhone 外观不变。
 - **来电接听后无音频修复（v0.9.3）**：来电时 App 在后台已上报 CallKit，随后用户打开 App 在应用内点「接听」时，那张**未被系统接听**的 CallKit 通话会一直占着音频会话，App 自己激活会话报 `!int`（OSStatus 560557684），`/audio/out` 根本没发出，表现为接通后一直恢复引擎、没有声音。现在应用内接听会先结束这张挂起的 CallKit 上报（`endPendingCallForInAppAnswer`），`CallAudio.start` 只有「CallKit 管着且确实由系统界面接听」时才等 CallKit 激活；有 CallKit 通话在管时不再 `setActive(false)` 去和系统抢会话。
 - **音频诊断增强（v0.9.3）**：音频日志保留 200 条，设置 → 通话音频显示全部日志并新增「复制全部日志」按钮；日志补充 `ensureAudio call=…`、`callkit managing/answered`、`start returned: streaming/http/err` 等行，便于下次贴文本定位。
+- **锁屏 CallKit 接听后上行无声修复（v0.9.4）**：日志显示引擎在 CallKit `didActivate` 之前 110 ms 就被看门狗建好，`didActivate` 又无条件 `setCategory` 重置 IO，路由连续变动三次后引擎仍 `isRunning=1` 但输入 tap 不再回调（整通 `micPeak=0`），对端听不到。现在 `start()` 在 CallKit 激活完成后才武装看门狗、引擎若早于最新 `didActivate` 则重建；`didActivate` 仅在类别/模式/选项确有差异时才 `setCategory`；新增麦克风看门狗（流式期间 tap 超过 1.5 s 无回调即重建引擎，最多 2 次）；上行统计行增加 `tap=回调/帧数` 与 `convErr=`，可区分“引擎输入死”（tap=0）和“路由麦克风本身静音”（tap>0 且 micPeak=0）。
 - **通话录音**：通话中（`active`）点「录音」开始，文件为 8 kHz 单声道 WAV，**混合对方下行与本机麦克风（双方声音）**，保存到 `Documents/Recordings/通话录音-yyyyMMdd-HHmmss.wav`；停止后通话页出现「导出录音」，也可在**设置 → 通话音频 → 录音文件**查看全部录音、分享或左滑删除。build 30 起 App 开启文件共享，可直接在 iPhone **文件 App → 我的 iPhone → SIMGate → Recordings** 里找到录音文件（build 29 只能通过 App 内分享按钮导出）。双向混音与文件 App 可见性已在 iPhone 17e / 17 Air 的 v0.8.1 build 30 上实测通过（2026-12-28）。
 - **短信**：「信息」页查看会话、发新短信；新短信到达会弹本地通知。
 - **未读角标**：App 图标角标 = 未读短信数 + 未查看未接来电数（「信息」/「最近通话」标签也会显示各自数量）。打开某个会话会清除该会话的未读短信；打开「最近通话」标签会清除未接来电角标。未读状态保存在本机（设备 API 没有标记已读接口）：新版本首次启动会把当时已有短信视为已读，之后到达的新短信才计数；没有被 App 读取过的设备短信会按设备未读标记计入。
@@ -107,7 +108,7 @@ ios/
 ### 省电模式与版本号
 
 - **省电模式**（「设置 → 连接 → 省电模式」，默认关闭）：关闭时固定每 2 秒轮询一次 `/status`，和之前行为一致；开启后由 SSE 事件流驱动即时更新，**空闲时每 15 秒、通话中每 1 秒**才查询设备（空闲时短信约每 45 秒、设备信息约每 90 秒刷新一次），可明显减少后台唤醒和耗电。代价是事件流若异常断开，最多晚约 15 秒才由轮询兜底恢复。
-- **版本号与构建号**：`MARKETING_VERSION`（当前 `0.9.3`）在 Xcode 工程中维护；每次 GitHub Actions 构建会用运行序号覆盖 `CURRENT_PROJECT_VERSION`。安装新 IPA 后到「设置 → 关于」查看 `版本` 与 `构建号`：构建号变了就说明新包已覆盖安装成功；没变则是 Sideloadly 没有覆盖或装的还是旧包。
+- **版本号与构建号**：`MARKETING_VERSION`（当前 `0.9.4`）在 Xcode 工程中维护；每次 GitHub Actions 构建会用运行序号覆盖 `CURRENT_PROJECT_VERSION`。安装新 IPA 后到「设置 → 关于」查看 `版本` 与 `构建号`：构建号变了就说明新包已覆盖安装成功；没变则是 Sideloadly 没有覆盖或装的还是旧包。
 
 ### 已知限制
 

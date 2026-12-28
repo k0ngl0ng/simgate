@@ -105,3 +105,16 @@
 - 版本：iOS `MARKETING_VERSION=0.9.3`（设备端仍 0.9.1 无改动）；提交 `266cd6d`，Actions run 39 首次因 `xcode-27` 排队 15 分钟未分配到运行器被取消（`job was not acquired`），rerun 后 15:26 构建 success；产物 `SIMGate-0.9.3-build39.ipa`（1,450,640 B，md5 `fc1fdd7e56e43c921da5b109e15921d9`，`DTSDKName=iphoneos27.1`、`0.9.3/39`）。
 - 待验证：两台手机覆盖安装 build 39 后重复「后台来电 → 打开 App → 应用内接听」与「锁屏 CallKit 接听」两条路径，确认 `/diag` 出现 `audio/out enc=v2`、`audio/in first POST` 且通话音正常；若仍失败，设置 → 通话音频 → 复制全部日志发回（含 `ensureAudio call=`、`callkit managing/answered`、`FAILED` 行）。
 - 备注：`xcode-27` 是 arm64 运行器，高峰期会排队甚至 15 分钟拿不到机器导致失败，重跑（rerun）通常立即成功。
+
+## 12. v0.9.4（build 41，仅 iOS）：锁屏 CallKit 接听后上行无声修复 + 麦克风看门狗
+
+- 现象（2026-12-28 15:29，call 159，build 39，锁屏 CallKit 接听，App 后台，蓝牙 OPPO Enco Free4 HFP）：这次音频流确实建立了——`start returned: streaming=1 http=200`，下行每 2 s 约 25 块 640 B（8 kHz 实时），上行 `ul ok=26/52/78/101 fail=0`；但每次上报 `micPeak=0`（持续 8 s 以上），对端听不到本机声音，约 10 s 后对方挂断（`downlink finished err=eof`）。
+- 日志时间线：`recover engine` 15:29:58.240 → `engine started` 58.491 → `callkit audio active=1` 58.631 —— 看门狗在 CallKit `didActivate` 之前约 110 ms 就建好了引擎；`didActivate` 里无条件 `setCategory(.playAndRecord, .voiceChat, [.allowBluetooth])` 对已在运行的引擎重置 IO，随后 58.630/58.637/58.638 连续三次路由变化；引擎仍 `running=1`、下行缓冲被正常消费（`pending=320f` 稳定），但输入 tap 不再回调 → 上行全是补的静音。
+- 根因：`CallAudio.start()` 在等待 CallKit 激活之前就设了 `sessionWanted = true`，0.5 s 看门狗提前 `recoverEngine` 自建引擎；`CallKitBridge.didActivate` 无条件重设 session 类别，把引擎输入打死而引擎不报错。
+- 修复：
+  - `CallAudio.start`：`sessionWanted` 改为 CallKit 激活完成（`callKitOwned` 赋值）后才置真，等待期间看门狗不建引擎；若引擎存在且 `engineActivationSeq < CallKitBridge.activationCount`（早于最新一次 `didActivate`），先拆掉重建。
+  - `CallKitBridge.didActivate`：仅当 `category/mode/options` 与目标不一致时才 `setCategory`；新增 `activationSeq`/`activationCount`。
+  - 麦克风看门狗 `recoveryTick`：`isStreaming` 且未静音时，输入 tap 超过 1.5 s 无回调（`lastTapAt ?? engineStartedAt`）即 `recoverEngine(reason: "mic tap stalled")`，每次 call 最多 2 次；在录的 `config change` 之外多一层保护。
+  - 诊断：上行统计改为 `ul ok=.. fail=.. micPeak=.. tap=回调/帧数f convErr=.. muted=..`，`engine started` 行增加 `ckAct=`；`tap=0` 表示引擎输入 dead，`tap>0 且 micPeak=0` 表示路由麦克风（如耳机）本身静音。
+- 版本：iOS `MARKETING_VERSION=0.9.4`（设备端仍 0.9.1 无改动）；提交 `ed8781b`，Actions run 41 success（15:41，排队约 5 分钟后分配）；产物 `SIMGate-0.9.4-build41.ipa`（1,453,994 B，md5 `410476a9dda6d4c5ad55cee9838dc4bd`，`DTSDKName=iphoneos27.1`、`0.9.4/41`）。
+- 待验证：两台覆盖安装 build 41 复测「锁屏/后台来电 → CallKit 接听」（蓝牙 HFP 与听筒各一次）与「后台来电 → 打开 App → 应用内接听」；确认 `ul … micPeak>0`（或 `tap>0`）、对端能听到；若仍无声，复制全部音频日志（看 `tap=` 判断是引擎输入死还是麦克风静音）。
