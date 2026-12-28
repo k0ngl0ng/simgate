@@ -57,7 +57,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private var recMic: [Int16] = []   // local mic samples waiting to be mixed
     private var recTimer: Timer?
     private(set) var lastHTTPStatus = 0
-    private static let logLimit = 80
+    private static let logLimit = 200
 
     private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 8000,
                                           channels: 1, interleaved: true)!
@@ -315,7 +315,16 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         guard gen == generation else { return }
         note("mic permission=1")
 
-        var callKitManaged = CallKitBridge.shared.isManaging(callID: callID)
+        let ckManaging = CallKitBridge.shared.isManaging(callID: callID)
+        let ckAnswered = CallKitBridge.shared.isSystemAnswered(callID: callID)
+        var callKitManaged = ckManaging && ckAnswered
+        note("callkit managing=\(ckManaging ? 1 : 0) answered=\(ckAnswered ? 1 : 0)")
+        if ckManaging && !ckAnswered {
+            // Pending (never answered in system UI) CallKit report: it never
+            // activates the session for us, so end it and take the session over.
+            let ended = CallKitBridge.shared.endPendingCallForInAppAnswer(callID: callID)
+            note("callkit report pending (not answered in system UI); taking over session (ended=\(ended ? 1 : 0))")
+        }
         if callKitManaged {
             let active = await CallKitBridge.shared.waitForAudioSessionActivation()
             guard gen == generation else { return }
@@ -529,7 +538,10 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private func stopEngine() {
         teardownEngineOnly()
         let session = AVAudioSession.sharedInstance()
-        if !callKitOwned, session.category.rawValue == AVAudioSession.Category.playAndRecord.rawValue {
+        // Never deactivate while CallKit still manages a call: fighting
+        // CallKit for the session causes the '!int' activation loops.
+        if !callKitOwned, !CallKitBridge.shared.managesAnyCall,
+           session.category.rawValue == AVAudioSession.Category.playAndRecord.rawValue {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
         }
     }

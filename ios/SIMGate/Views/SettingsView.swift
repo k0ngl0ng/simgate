@@ -493,19 +493,28 @@ struct AudioDiagnosticsView: View {
                 }
             }
 
-            Section("音频日志（最近 40 条，复现后在此截图）") {
+            Section {
                 if model.callAudio.log.isEmpty {
                     Text("暂无记录")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 } else {
-                    ForEach(Array(model.callAudio.log.suffix(40))) { e in
+                    Button {
+                        UIPasteboard.general.string = model.callAudio.log
+                            .map { "\(Self.clock.string(from: $0.time)) \($0.text)" }
+                            .joined(separator: "\n")
+                    } label: {
+                        Label("复制全部日志（\(model.callAudio.log.count) 条）", systemImage: "doc.on.doc")
+                    }
+                    ForEach(model.callAudio.log) { e in
                         Text("\(Self.clock.string(from: e.time)) \(e.text)")
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.primary)
                             .textSelection(.enabled)
                     }
                 }
+            } header: {
+                Text("音频日志（最近 \(model.callAudio.log.count) 条，复现后点上方复制）")
             }
 
             Section {

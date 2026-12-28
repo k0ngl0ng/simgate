@@ -1134,6 +1134,7 @@ final class AppModel: ObservableObject {
         }
         audioCallID = call.id
         audioNotice = nil
+        callAudio.note("ensureAudio call=\(call.id) state=\(call.state) dir=\(call.dir) ckReported=\(CallKitBridge.shared.reportedCount)")
         keepAlive.pause()
         // A stale CallKit report from an earlier call keeps the system call
         // UI alive and can make the system treat the audio session as held by
@@ -1165,6 +1166,7 @@ final class AppModel: ObservableObject {
                 }
                 if self.callAudio.isStreaming { break }
                 await self.callAudio.start(api: api, callID: call.id)
+                self.callAudio.note("start returned: streaming=\(self.callAudio.isStreaming ? 1 : 0) http=\(self.callAudio.lastHTTPStatus) err=\(self.callAudio.errorText ?? "-")")
                 if self.callAudio.isStreaming { break }
                 if self.callAudio.lastHTTPStatus == 403 {
                     self.audioUnavailableCallID = call.id
@@ -1334,6 +1336,13 @@ final class AppModel: ObservableObject {
     }
 
     func answer(_ id: String) {
+        // Answering from the in-app screen while a CallKit report for this
+        // call is still pending: end the pending report so the system does
+        // not hold the audio session (otherwise setActive fails with '!int'
+        // and the call connects without audio).
+        if CallKitBridge.shared.endPendingCallForInAppAnswer(callID: id) {
+            callAudio.note("answer in-app: ended pending CallKit report")
+        }
         if ringingCallID == id {
             ringingCallID = nil
             ringer.stop()

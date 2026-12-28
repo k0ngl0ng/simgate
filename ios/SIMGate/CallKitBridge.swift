@@ -34,6 +34,7 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     private var reportedUUIDs: [String: UUID] = [:]   // callID -> CallKit UUID
     private var callIDByUUID: [UUID: String] = [:]
     private var connectedUUIDs: Set<UUID> = []
+    private var systemAnsweredUUIDs: Set<UUID> = []
     private var audioActive = false
 
     private override init() {
@@ -117,6 +118,7 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         }
         callIDByUUID[uuid] = nil
         connectedUUIDs.remove(uuid)
+        systemAnsweredUUIDs.remove(uuid)
         lock.unlock()
         provider.reportCall(with: uuid, endedAt: nil, reason: reason)
     }
@@ -139,6 +141,7 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
             reportedUUIDs[id] = nil
             callIDByUUID[uuid] = nil
             connectedUUIDs.remove(uuid)
+            systemAnsweredUUIDs.remove(uuid)
         }
         lock.unlock()
         for (_, uuid) in stale {
@@ -150,6 +153,49 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         lock.lock()
         defer { lock.unlock() }
         return reportedUUIDs[callID] != nil
+    }
+
+    /// True when the user answered this call from the system CallKit UI (lock
+    /// screen / banner). Only then will CallKit activate the audio session for
+    /// us; a pending report that was never answered in CallKit will not.
+    func isSystemAnswered(callID: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let uuid = reportedUUIDs[callID] else { return false }
+        return systemAnsweredUUIDs.contains(uuid)
+    }
+
+    /// True while any CallKit call is still reported (used to keep our own
+    /// session deactivation from fighting CallKit for the audio session).
+    var managesAnyCall: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !reportedUUIDs.isEmpty
+    }
+
+    /// The call is being answered from the in-app screen while a CallKit
+    /// report for it is still pending (app was background when it rang, then
+    /// the user opened the app and tapped 接听). A pending CallKit call keeps
+    /// the system from activating our AVAudioSession (OSStatus 560557684
+    /// '!int'), so end the pending report first and take the session over
+    /// ourselves. Returns true when a report was ended.
+    @discardableResult
+    func endPendingCallForInAppAnswer(callID: String) -> Bool {
+        lock.lock()
+        let uuid = reportedUUIDs[callID]
+        let answered = uuid.map { systemAnsweredUUIDs.contains($0) } ?? false
+        if let uuid, !answered {
+            reportedUUIDs[callID] = nil
+            callIDByUUID[uuid] = nil
+            connectedUUIDs.remove(uuid)
+            systemAnsweredUUIDs.remove(uuid)
+        }
+        lock.unlock()
+        if let uuid, !answered {
+            provider.reportCall(with: uuid, endedAt: nil, reason: .answeredElsewhere)
+            return true
+        }
+        return false
     }
 
     /// CallKit activates the audio session after the user answers; wait for
@@ -182,6 +228,7 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         let id = callIDByUUID.removeValue(forKey: uuid)
         if let id { reportedUUIDs[id] = nil }
         connectedUUIDs.remove(uuid)
+        systemAnsweredUUIDs.remove(uuid)
         return id
     }
 
@@ -193,6 +240,7 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         reportedUUIDs.removeAll()
         callIDByUUID.removeAll()
         connectedUUIDs.removeAll()
+        systemAnsweredUUIDs.removeAll()
         audioActive = false
         lock.unlock()
         for id in ids {
@@ -202,6 +250,9 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
 
     func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
         let id = callID(for: action.callUUID)
+        lock.lock()
+        systemAnsweredUUIDs.insert(action.callUUID)
+        lock.unlock()
         action.fulfill()
         if let id {
             DispatchQueue.main.async { [weak self] in self?.onAnswer?(id) }
