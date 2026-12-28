@@ -11,13 +11,25 @@ on:
 
 jobs:
   build:
-    # Intel runner starts almost immediately; macos-15 (arm64) often sat 15 min then got cancelled
-    runs-on: macos-15-intel
+    # xcode-27 (macOS 27, arm64) ships the iOS 27 SDK. Apps built with the
+    # iOS 26 SDK or earlier are letterboxed on iPhone Duo's inner display;
+    # the 27 SDK (27.1 preferred) fills the display and moves bars to the side.
+    # Intel macos-15-intel only has the iOS 18.5 SDK.
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
 
-      - name: Show Xcode version
-        run: xcodebuild -version
+      - name: Select Xcode 27
+        run: |
+          for v in 27.1 27.2 27.0 27.3; do
+            if [ -d "/Applications/Xcode_${v}.app" ]; then
+              echo "DEVELOPER_DIR=/Applications/Xcode_${v}.app/Contents/Developer" >> "$GITHUB_ENV"
+              echo "Using Xcode ${v}"
+              break
+            fi
+          done
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos
 
       - name: Build SIMGate (unsigned)
         run: |
@@ -38,9 +50,15 @@ jobs:
       - name: Verify stamped version
         run: |
           cd ios
-          plutil -p build/Release-iphoneos/SIMGate.app/Info.plist | grep -E "CFBundleShortVersionString|CFBundleVersion"
+          plutil -p build/Release-iphoneos/SIMGate.app/Info.plist | grep -E "CFBundleShortVersionString|CFBundleVersion|DTSDKName|DTPlatformVersion|UISupportedInterfaceOrientations"
           ls -la build/Release-iphoneos/SIMGate.app/PlugIns/
           plutil -p build/Release-iphoneos/SIMGate.app/PlugIns/SIMGateShare.appex/Info.plist | grep -E "CFBundleShortVersionString|CFBundleVersion|NSExtensionPointIdentifier"
+          sdk=$(plutil -extract DTSDKName raw -o - build/Release-iphoneos/SIMGate.app/Info.plist)
+          echo "Built with SDK: $sdk"
+          case "$sdk" in
+            iphoneos27*) ;;
+            *) echo "::error::Expected iOS 27 SDK (iPhone Duo full-screen), got $sdk"; exit 1 ;;
+          esac
 
       - name: Package unsigned IPA
         run: |

@@ -34,6 +34,7 @@ struct MessagesView: View {
                         }
                     }
                     .listStyle(.plain)
+                    .readableColumn(640)
                 }
             }
             .background(Color(uiColor: .systemBackground))
@@ -231,6 +232,8 @@ struct ConversationView: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .background(Color(uiColor: .systemBackground))
+            .readableColumn(680)
+            .background(Color(uiColor: .systemBackground).ignoresSafeArea())
             .onAppear {
                 if !initialDraft.isEmpty && draft.isEmpty {
                     draft = initialDraft
@@ -346,6 +349,8 @@ struct ConversationView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
+            .frame(maxWidth: 660)
+            .frame(maxWidth: .infinity)
         }
         .background(Color(uiColor: .systemBackground))
     }

@@ -38,6 +38,16 @@ struct MainTabView: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
+        if #available(iOS 18.0, *) {
+            // On wide screens (iPhone Duo unfolded) this becomes a leading
+            // sidebar instead of a bottom bar; compact phones are unchanged.
+            tabs.tabViewStyle(.sidebarAdaptable)
+        } else {
+            tabs
+        }
+    }
+
+    private var tabs: some View {
         TabView(selection: $model.selectedTab) {
             RecentsView()
                 .tabItem { Label("最近通话", systemImage: "clock") }

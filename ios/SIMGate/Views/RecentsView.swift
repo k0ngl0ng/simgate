@@ -34,6 +34,7 @@ struct RecentsView: View {
                         }
                     }
                     .listStyle(.plain)
+                    .readableColumn(640)
                 }
             }
             .overlay(alignment: .top) {

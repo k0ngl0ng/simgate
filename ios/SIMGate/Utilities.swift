@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import UserNotifications
+import SwiftUI
 
 // MARK: - Keychain (token / server address / pinned CA)
 
@@ -161,5 +162,16 @@ final class Notifier {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(withIdentifiers: ids)
         center.removeDeliveredNotifications(withIdentifiers: ids)
+    }
+}
+
+// MARK: - Adaptive layout (iPhone Duo / wide windows)
+
+extension View {
+    /// Centers content in a readable column on wide windows (iPhone Duo
+    /// unfolded ~890 pt, landscape) and stays full width on compact phones.
+    func readableColumn(_ maxWidth: CGFloat = 640) -> some View {
+        frame(maxWidth: maxWidth, alignment: .center)
+            .frame(maxWidth: .infinity, alignment: .center)
     }
 }

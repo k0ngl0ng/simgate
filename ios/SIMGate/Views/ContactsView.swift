@@ -62,6 +62,7 @@ struct ContactsView: View {
             }
         }
         .listStyle(.plain)
+        .readableColumn(640)
         .searchable(text: $query,
                     placement: .navigationBarDrawer(displayMode: .always),
                     prompt: "搜索姓名或号码")
@@ -158,6 +159,7 @@ struct ContactDetailView: View {
                 }
                 Spacer(minLength: 0)
             }
+            .frame(maxWidth: 560)
             .frame(maxWidth: .infinity)
         }
         .background(Color(uiColor: .systemGroupedBackground))

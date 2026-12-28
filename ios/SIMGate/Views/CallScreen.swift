@@ -71,7 +71,21 @@ struct CallScreen: View {
         ZStack {
             background
             if let call = model.focusCall {
-                content(for: call)
+                GeometryReader { geo in
+                    if geo.size.height >= 520 {
+                        content(for: call)
+                            .frame(maxWidth: 520, maxHeight: .infinity)
+                            .frame(maxWidth: .infinity)
+                    } else {
+                        // Short landscape / tent postures: let the screen scroll
+                        // instead of clipping the hang-up button.
+                        ScrollView {
+                            content(for: call)
+                                .frame(maxWidth: 520)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                }
             }
         }
         .interactiveDismissDisabled(true)

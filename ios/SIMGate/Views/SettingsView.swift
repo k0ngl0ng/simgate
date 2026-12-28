@@ -147,6 +147,8 @@ struct SettingsView: View {
                     Text("构建号由 GitHub Actions 每次构建自动递增，安装新 IPA 后可在「设置 → 关于」核对是否已更新。")
                 }
             }
+            .readableColumn(700)
+            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("设置")
             .onDisappear { model.stopSoundPreview() }
             .confirmationDialog("确定解除配对？", isPresented: $showUnpair, titleVisibility: .visible) {
@@ -271,6 +273,8 @@ struct SoundPickerView: View {
                 }
             }
         }
+        .readableColumn(680)
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "搜索声音")
         .navigationTitle(kind.title)
         .navigationBarTitleDisplayMode(.inline)
@@ -510,6 +514,8 @@ struct AudioDiagnosticsView: View {
                     .foregroundColor(.secondary)
             }
         }
+        .readableColumn(680)
+        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
         .navigationTitle("通话音频")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { reloadRecordings() }
