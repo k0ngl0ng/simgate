@@ -43,6 +43,14 @@ final class AppModel: ObservableObject {
     @Published var callScreenPresented = false
     @Published var history: [HistoryEntry] = []
     @Published var lastError: String?
+
+    /// Idempotency keys for SMS send / dial (v0.9.1). An intent keeps its
+    /// request_id until it succeeds, so a manual retry after a timeout or a
+    /// dropped connection reuses the same key and the device replays the
+    /// original result instead of sending / dialing twice.
+    private var smsIntentIDs: [String: (id: String, at: Date)] = [:]
+    private var dialIntent: (number: String, id: String, at: Date)?
+    private let intentTTL: TimeInterval = 300
     @Published var pairing = false
     @Published var baseURLText = "https://192.168.9.1:8443"
     @Published var keepAliveEnabled = true
@@ -686,7 +694,17 @@ final class AppModel: ObservableObject {
 
     func sendSMS(to peer: String, text: String) async throws {
         guard let api else { throw APIError(message: "尚未配对", status: 0) }
-        let m = try await api.sendSMS(to: peer, text: text)
+        let key = peer + "\n" + text
+        let now = Date()
+        let reqID: String
+        if let prev = smsIntentIDs[key], now.timeIntervalSince(prev.at) < intentTTL {
+            reqID = prev.id
+        } else {
+            reqID = UUID().uuidString
+        }
+        smsIntentIDs[key] = (reqID, now)
+        let m = try await api.sendSMS(to: peer, text: text, requestID: reqID)
+        smsIntentIDs.removeValue(forKey: key)
         if let m { mergeSingleSMS(m) }
     }
 
@@ -1285,9 +1303,18 @@ final class AppModel: ObservableObject {
             lastError = "尚未配对"
             return
         }
+        let now = Date()
+        let reqID: String
+        if let prev = dialIntent, prev.number == num, now.timeIntervalSince(prev.at) < 120 {
+            reqID = prev.id
+        } else {
+            reqID = UUID().uuidString
+        }
+        dialIntent = (num, reqID, now)
         Task {
             do {
-                let c = try await api.dial(number: num)
+                let c = try await api.dial(number: num, requestID: reqID)
+                self.dialIntent = nil
                 if let c {
                     self.calls.removeAll { $0.id == c.id }
                     self.calls.append(c)
@@ -1295,8 +1322,11 @@ final class AppModel: ObservableObject {
                 }
             } catch let e as APIError where e.code == "unconfirmed" {
                 // The modem may have dialed; check state before retrying.
+                // Keep dialIntent so an immediate retry reuses the request_id.
                 self.lastError = e.message
                 await self.refreshStatus()
+            } catch let e as APIError where e.code == "pending" {
+                self.lastError = e.message
             } catch {
                 self.lastError = "拨号失败：\(Self.shortError(error))"
             }

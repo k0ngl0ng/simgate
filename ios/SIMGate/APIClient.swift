@@ -172,11 +172,17 @@ final class APIClient: @unchecked Sendable {
         return r.sms
     }
 
-    func sendSMS(to: String, text: String) async throws -> SMS? {
-        struct Body: Encodable { let to: String; let text: String }
-        let body = try JSONEncoder().encode(Body(to: to, text: text))
+    /// `requestID` (idempotency key, 8–128 chars) makes retries safe: the
+    /// device replays the original result for the same ID instead of sending
+    /// a second SMS. Devices without the idempotency feature ignore the field.
+    func sendSMS(to: String, text: String, requestID: String? = nil) async throws -> SMS? {
+        struct Body: Encodable { let to: String; let text: String; let request_id: String? }
+        let body = try JSONEncoder().encode(Body(to: to, text: text, request_id: requestID))
         let req = try makeRequest("api/v1/sms", method: "POST", body: body)
         let r = try await send(req, SMSSendResponse.self)
+        if r.sms == nil, r.status == "pending" {
+            throw APIError(message: "设备正在处理上一条发送，请稍候重试", status: 202, code: "pending")
+        }
         return r.sms
     }
 
@@ -194,11 +200,16 @@ final class APIClient: @unchecked Sendable {
         return r.region ?? ""
     }
 
-    func dial(number: String) async throws -> Call? {
-        struct Body: Encodable { let number: String }
-        let body = try JSONEncoder().encode(Body(number: number))
+    /// `requestID` (idempotency key) makes a retried dial reuse the original
+    /// call instead of placing a second one.
+    func dial(number: String, requestID: String? = nil) async throws -> Call? {
+        struct Body: Encodable { let number: String; let request_id: String? }
+        let body = try JSONEncoder().encode(Body(number: number, request_id: requestID))
         let req = try makeRequest("api/v1/call/dial", method: "POST", body: body)
         let r = try await send(req, CallResponse.self)
+        if r.call == nil, r.status == "pending" {
+            throw APIError(message: "设备正在处理上一条拨号，请稍候", status: 202, code: "pending")
+        }
         return r.call
     }
 

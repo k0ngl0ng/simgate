@@ -57,12 +57,12 @@ Authorization: Bearer <token>
 ### GET /api/v1/info（无鉴权）
 
 ```json
-{"product":"SIMGate","version":"0.1.0","device_id":"bd17e4b9","name":"F50","backend":"at","paired":true,
+{"product":"SIMGate","version":"0.9.1","device_id":"bd17e4b9","name":"F50","backend":"at","paired":true,
  "audio":true,"https":"8443",
- "features":{"hold":true,"sms_delete":true,"region":true,"audio_enc":true}}
+ "features":{"hold":true,"sms_delete":true,"region":true,"audio_enc":true,"idempotency":true}}
 ```
 
-`features` 告知客户端可选能力：`hold`（通话保持/恢复）、`sms_delete`（删除模块侧短信）、`region`（离线归属地查询）、`audio_enc`（语音音频 v2 端到端加密帧，见 §4）。
+`features` 告知客户端可选能力：`hold`（通话保持/恢复）、`sms_delete`（删除模块侧短信）、`region`（离线归属地查询）、`audio_enc`（语音音频 v2 端到端加密帧，见 §4）、`idempotency`（`POST /sms` 与 `POST /call/dial` 支持 `request_id` 幂等，见下）。
 
 ### GET /api/v1/status
 
@@ -94,10 +94,10 @@ Authorization: Bearer <token>
 ### POST /api/v1/sms
 
 ```json
-{"to":"10086","text":"余额"}
+{"to":"10086","text":"余额","request_id":"5f0c2a1e-…"}
 ```
 
-返回 `{"sms": {...}}`。文本经 UCS2 编码（中文可用）；单条 ≤ 70 字符（AT 文本模式限制）。
+返回 `{"sms": {...}}`。文本经 UCS2 编码（中文可用）；单条 ≤ 70 字符（AT 文本模式限制）。`request_id` 可选（见「幂等请求」）。
 
 ### DELETE /api/v1/sms/{id} → `{"ok":true}`
 
@@ -117,11 +117,25 @@ HTTP 504 {"error":"拨号结果未确认，请先查看通话状态，不要重�
 
 客户端应刷新状态确认结果，不要直接重发。
 
+### 幂等请求（`request_id`，v0.9.1）
+
+`POST /api/v1/sms` 与 `POST /api/v1/call/dial` 的 JSON 可带 `request_id`：8–128 位字母、数字、`_.:-`（UUID 即可）。**同一次用户意图的重试沿用同一个 ID**；新意图换新 ID。
+
+- 设备在调用基带**之前**把意图原子写入 `/etc/simgate/ops.json`（0600，按「客户端 + request_id」隔离），完成/不确定的结果保留：`done` 24 小时、`uncertain` 7 天，最多 512 条。
+- 相同 ID、相同内容再次请求：
+  - 已完成 → 重放原响应（`200`，响应头 `X-SIMGate-Replay: 1`，体内即原 `{"sms":…}` / `{"call":…}`），**不会再次下发 AT 命令**；
+  - 仍在处理 → `202 {"status":"pending","request_id":"…"}`（带 `Retry-After: 1`），稍后同 ID 重试即可取结果；
+  - 上次超时/设备重启导致不确定 → `504 {"code":"unconfirmed", …}`，**不会自动补发**，先核对再决定；
+  - 同 ID 但内容不同 → `409 {"error":"request_id 已用于不同的请求内容","code":"request_id_conflict"}`。
+- 明确失败（如号码无效、模块拒绝）：记录被清除，同 ID 重试会重新执行。
+- 带 `request_id` 的请求与客户端连接解耦：手机连接中途断开时，设备侧命令仍会执行完并把结果写入记录，重试即可取回。
+- 不带 `request_id`：行为与旧版一致，无去重。
+
 ### 通话
 
 | 请求 | 说明 |
 |---|---|
-| `POST /api/v1/call/dial` `{"number":"10010"}` | 返回 `{"call":{...}}`，状态 `dialing` |
+| `POST /api/v1/call/dial` `{"number":"10010","request_id":"…"}` | 返回 `{"call":{...}}`，状态 `dialing`；`request_id` 可选（幂等，同 `POST /sms`） |
 | `POST /api/v1/call/answer` `{"id":"at-1"}` | 接听来电（`ATA`） |
 | `POST /api/v1/call/hangup` `{"id":"at-1"}` | 挂断（`ATH`），同时关闭该通话的音频会话 |
 | `POST /api/v1/call/dtmf` `{"id":"call-1","digit":"5"}` | 通话中按键音（IVR 菜单/客服电话）：`digit` 为 `0-9*#` 单个字符。e5 后端执行 `mmcli -o <call> --send-dtmf=<digit>`；通话未接通返回 `409`，已结束返回 `409 {"error":"通话已结束"}` |

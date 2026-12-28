@@ -65,3 +65,15 @@
 - 会话内：气泡行改为 `List` 行，左滑（可满滑）直接删除单条；原长按菜单删除（带确认）保留。
 - 最近通话：每行左滑（可满滑）删除本地历史记录（`AppModel.deleteHistory`，同步清理未接角标）。
 - 未修：主动拨号后偶发不进入通话界面（`fullScreenCover` 状态失步，重启 App 恢复），用户要求暂缓；设备日志证实通话与音频流在设备侧正常，仅界面未呈现。
+
+## 9. v0.9.1（build 35）：发送/拨号幂等
+
+- 设备端：
+  - 新增 `internal/server/idempotency.go`：`ops.json`（`<StateDir>/ops.json`，0600，原子写）按「客户端 + request_id」记录 `pending → done | uncertain`，`done` 保留 24h、`uncertain` 7 天、上限 512 条；进程重启时残留 `pending` 提升为 `uncertain`，绝不自动重发。
+  - `POST /api/v1/sms`、`POST /api/v1/call/dial` 接受可选 `request_id`（8–128 位 `[A-Za-z0-9_.:-]`）：完成后重放原响应（`200` + `X-SIMGate-Replay: 1`）、处理中 `202 pending`、不确定 `504 unconfirmed`、同 ID 异内容 `409 request_id_conflict`、明确失败清除记录可复用。
+  - 带 `request_id` 的命令用 `context.WithoutCancel` + 45s 超时执行，客户端断线不影响基带命令完成与结果落盘。
+  - `/api/v1/info` 的 `features` 新增 `idempotency: true`；`/diag` 记录 replay/pending/conflict/uncertain。
+  - 测试：`internal/server/idempotency_test.go` 7 组（重放、冲突与校验、拨号重放、超时不重发、并发 202、重启 pending→uncertain、无 ID 旧行为）。
+- iOS：
+  - `APIClient.sendSMS/dial` 透传 `request_id`，识别 `202 pending`；`AppModel` 为每个发送意图/拨号意图生成 UUID，失败后在 TTL（短信 5 分钟、拨号 2 分钟）内重试沿用同 ID，成功清除；旧设备忽略该字段不受影响。
+- 版本：设备端与 iOS 升至 `0.9.1`；设备端二进制需重装（`install-e5.sh`）。

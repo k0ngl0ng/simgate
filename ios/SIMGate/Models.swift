@@ -7,9 +7,10 @@ struct DeviceFeatures: Codable, Equatable {
     var smsDelete: Bool?
     var region: Bool?
     var audioEnc: Bool?
+    var idempotency: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case hold, region
+        case hold, region, idempotency
         case smsDelete = "sms_delete"
         case audioEnc = "audio_enc"
     }
@@ -98,9 +99,9 @@ struct StatusResponse: Codable {
 }
 
 struct SMSListResponse: Codable { var sms: [SMS] }
-struct SMSSendResponse: Codable { var sms: SMS? }
+struct SMSSendResponse: Codable { var sms: SMS?; var status: String? }
 struct CallsResponse: Codable { var calls: [Call] }
-struct CallResponse: Codable { var call: Call? }
+struct CallResponse: Codable { var call: Call?; var status: String? }
 
 struct PairResponse: Codable {
     var token: String

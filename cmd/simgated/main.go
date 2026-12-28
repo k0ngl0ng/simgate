@@ -24,7 +24,7 @@ import (
 	"simgate/internal/server"
 )
 
-const version = "0.9.0" // keep in sync with ios/SIMGate.xcodeproj MARKETING_VERSION
+const version = "0.9.1" // keep in sync with ios/SIMGate.xcodeproj MARKETING_VERSION
 
 func defaultPairFile() string {
 	return filepath.Join(os.TempDir(), "simgate-pair.json")

@@ -96,6 +96,10 @@ type Server struct {
 
 	pairLim *pairLimiter
 
+	// ops dedupes side-effecting requests that carry a request_id
+	// (SMS send, dial), persisted to <StateDir>/ops.json.
+	ops *opStore
+
 	audioStatMu sync.Mutex
 	audioStats  map[string]*AudioStat
 
@@ -141,6 +145,7 @@ func New(cfg Config, m modem.Modem) (*Server, error) {
 	if err := s.loadState(); err != nil {
 		return nil, err
 	}
+	s.ops = newOpStore(filepath.Join(cfg.StateDir, "ops.json"))
 	s.routes()
 	s.httpSv = &http.Server{Addr: cfg.Listen, Handler: s.mux}
 	if cfg.TLSAddr != "" {
@@ -603,10 +608,11 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"audio":     s.audioAvailable(),
 		"https":     s.httpsPort(),
 		"features": map[string]bool{
-			"hold":       true,
-			"sms_delete": true,
-			"region":     true,
-			"audio_enc":  true,
+			"hold":        true,
+			"sms_delete":  true,
+			"region":      true,
+			"audio_enc":   true,
+			"idempotency": true,
 		},
 	})
 }
@@ -710,8 +716,9 @@ func (s *Server) handleSMSList(w http.ResponseWriter, r *http.Request, c *Client
 
 func (s *Server) handleSMSSend(w http.ResponseWriter, r *http.Request, c *Client) {
 	var req struct {
-		To   string `json:"to"`
-		Text string `json:"text"`
+		To        string `json:"to"`
+		Text      string `json:"text"`
+		RequestID string `json:"request_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -721,17 +728,47 @@ func (s *Server) handleSMSSend(w http.ResponseWriter, r *http.Request, c *Client
 		writeErr(w, http.StatusBadRequest, "收件人和内容不能为空")
 		return
 	}
-	sms, err := s.modem.SendSMS(r.Context(), req.To, req.Text)
+	reqID := strings.TrimSpace(req.RequestID)
+	if reqID != "" && !validRequestID(reqID) {
+		writeErr(w, http.StatusBadRequest, "request_id 格式无效（8–128 位字母、数字、_.:-）")
+		return
+	}
+	if reqID != "" {
+		hash := opPayloadHash(opKindSMS, req.To, req.Text)
+		if s.replayOp(w, c, opKindSMS, reqID, hash) {
+			return
+		}
+	}
+	ctx := r.Context()
+	if reqID != "" {
+		// Detach from the client connection: if the network drops mid-send the
+		// modem command still finishes and its outcome is recorded, so a retry
+		// with the same request_id gets the result instead of a second send.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
+		defer cancel()
+	}
+	sms, err := s.modem.SendSMS(ctx, req.To, req.Text)
 	if err != nil {
 		s.diagf("sms to %s by %s FAILED: %v", req.To, c.Name, err)
-		if isUnconfirmed(err) {
+		if isUnconfirmed(err) || (reqID != "" && errors.Is(err, context.Canceled)) {
+			if reqID != "" {
+				s.ops.finish(c.ID, reqID, opUncertain, nil)
+			}
 			writeUnconfirmed(w, "发送结果未确认，请先核对收件情况，不要直接重发")
 			return
+		}
+		if reqID != "" {
+			s.ops.drop(c.ID, reqID) // definitive failure: safe to reuse the id
 		}
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	s.diagf("sms to %s by %s -> %s", req.To, c.Name, sms.ID)
+	if reqID != "" {
+		body, _ := json.Marshal(map[string]any{"sms": sms})
+		s.ops.finish(c.ID, reqID, opDone, body)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"sms": sms})
 }
 
@@ -784,23 +821,51 @@ func (s *Server) handleCalls(w http.ResponseWriter, r *http.Request, c *Client) 
 
 func (s *Server) handleDial(w http.ResponseWriter, r *http.Request, c *Client) {
 	var req struct {
-		Number string `json:"number"`
+		Number    string `json:"number"`
+		RequestID string `json:"request_id"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.Number == "" {
 		writeErr(w, http.StatusBadRequest, "需要号码")
 		return
 	}
-	call, err := s.modem.Dial(r.Context(), req.Number)
+	reqID := strings.TrimSpace(req.RequestID)
+	if reqID != "" && !validRequestID(reqID) {
+		writeErr(w, http.StatusBadRequest, "request_id 格式无效（8–128 位字母、数字、_.:-）")
+		return
+	}
+	if reqID != "" {
+		hash := opPayloadHash(opKindDial, req.Number)
+		if s.replayOp(w, c, opKindDial, reqID, hash) {
+			return
+		}
+	}
+	ctx := r.Context()
+	if reqID != "" {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
+		defer cancel()
+	}
+	call, err := s.modem.Dial(ctx, req.Number)
 	if err != nil {
 		s.diagf("dial %s by %s FAILED: %v", req.Number, c.Name, err)
-		if isUnconfirmed(err) {
+		if isUnconfirmed(err) || (reqID != "" && errors.Is(err, context.Canceled)) {
+			if reqID != "" {
+				s.ops.finish(c.ID, reqID, opUncertain, nil)
+			}
 			writeUnconfirmed(w, "拨号结果未确认，请先查看通话状态，不要重复拨号")
 			return
+		}
+		if reqID != "" {
+			s.ops.drop(c.ID, reqID)
 		}
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	s.diagf("dial %s by %s -> call %s", req.Number, c.Name, call.ID)
+	if reqID != "" {
+		body, _ := json.Marshal(map[string]any{"call": call})
+		s.ops.finish(c.ID, reqID, opDone, body)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"call": call})
 }
 
