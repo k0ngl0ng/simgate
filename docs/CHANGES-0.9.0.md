@@ -1,0 +1,58 @@
+# SIMGate 0.9.0（P0 安全加固）变更说明
+
+- 提交：`673c51f`（分支 `main`），构建：GitHub Actions run 32（build 32）
+- 版本号：`0.9.0`（`cmd/simgated/main.go` 与 `ios/SIMGate.xcodeproj` 的 `MARKETING_VERSION` 同步）
+- 范围：AeroSIM 差距清单中的 P0（安全）三项 + P1-5 音频帧计数诊断；不改中继代理语义、不改配对码格式（仍 6 位数字）
+- 兼容性：旧客户端（build ≤ 30 / 旧 Web 缓存）不带 `?enc=v2`，仍走裸 PCM 与旧配对流程；旧 `simgated` 没有 `features.audio_enc`，新 App 自动回退明文
+
+## 1. 语音音频端到端加密（P0-2，audio v2）
+
+- 新包 `internal/audioframe`：帧格式 `type(1) | seq(4) | ts(4) | len(2) | prefix(4) | ciphertext(len) | tag(16)`（大端），AES-256-GCM，AAD=前 15 字节头，nonce=`prefix(4)||0||seq(4)`；`prefix` 每流随机，重连后 seq 从 1 重新计数不会复用 nonce；接收端强制 `seq` 严格递增。
+- 密钥：`HKDF-SHA256(ikm = ASCII(hex(sha256(token))), salt = "simgate-audio/v2/"+deviceID, info = "out"|"in")`。设备端只用已保存的 `token_hash` 推导，不新增持久化密钥；客户端（Web/iOS）从 bearer token 本地推导。上下行分方向密钥。
+- `GET /api/v1/audio/out?call=…&enc=v2` 返回加密帧流（响应头 `X-SIMGate-Audio: v2`）；`POST /api/v1/audio/in?call=…&enc=v2` 接收 1+ 个完整帧。认证失败/截断/乱序/重放：上行 `400` 并计入 `dropped`，下行客户端断开重连。
+- `/api/v1/info` 的 `features` 增加 `"audio_enc": true`。
+- Web 控制台：新增 `internal/webui/static/audio_v2.js`（WebCrypto HKDF/AES-GCM），`app.js` 的 `startAudio/uplinkTick/downlinkLoop` 接入；WebCrypto 不可用或功能缺失时自动退回旧路径。
+- iOS：新增 `ios/SIMGate/AudioFrame.swift`（CryptoKit HMAC/HKDF + AES.GCM），`CallAudio` 上行逐 POST 封帧、下行按帧重组解密后进入原 PCM 处理；`APIClient.audioKey(direction:)` 派生密钥，`audioOutRequest/audioInRequest` 带 `enc=v2`；`DeviceFeatures.audioEnc` 解析 `audio_enc`。无 token/deviceID 或旧设备时自动退回明文。
+- 测试向量（Go / JS / Swift 共用）：key=`DeriveKey("0123…cdef","58db19c4","out")`、seq=1、ts=1000、prefix=`11223344`、payload=`1000f0ff` → `0100000001000003e8000411223344fe244383e91385d80e689327c5dd5cca8262d307`。
+  - `go test ./internal/audioframe` 校验 KAT/往返/重放/篡改；
+  - `node _dev/audio_v2_test.mjs` 校验 JS 与 Go KAT 及 Node 独立 HKDF/AES-GCM 互通；
+  - `go test ./internal/server -run TestAudioV2` 用 mock modem 走完整 HTTP 上下行加解密 + 错误帧拒绝 + `/diag.audio` 计数。
+
+## 2. relay 控制隧道 TLS + 证书指纹固定（P0-1）
+
+- `internal/relay/tlspin.go`：`EnsureCert(dir)` 生成/加载 ECDSA P-256 自签证书（`relay-cert.pem`/`relay-key.pem`，10 年）并返回 DER SHA-256 指纹；`PinTLSConfig(pin)` 只接受指纹完全匹配的证书（TLS ≥ 1.2）。
+- `simgaterelay`：默认在 `-tls-dir`（默认 `relay-tls`）启用 TLS，启动日志打印指纹与设备端配置示例；`SIMGATE/1` 握手与 Yamux（含 SSE、音频）全部在 TLS 内。`-no-tls` 仅兼容旧设备。
+- `simgated`：新增 `-relay-fp <hex指纹>`；设置后在连接 relay 时做 TLS 握手并固定证书。未设置时仍为旧明文（兼容）。
+- 测试：`internal/relay` 的代理/拒绝错误 secret 用例改为 TLS+pin；新增指纹不匹配与明文客户端被拒、旧明文兼容模式用例全部通过。
+
+## 3. 配对防爆破（P0-3）
+
+- 配对码文件 `/tmp/simgate-pair.json` 只写 `{"code_hash":"<sha256(\"simgate-pair/v1:\"+code)>","expires":…}`，不再落盘明文码；`simgated pair` 仍在终端打印一次明文。
+- `POST /api/v1/pair` 限速：每 IP 5 次/分钟、全局 20 次/分钟；同一 IP 连续 10 次错码锁定 5 分钟，全局累计 30 次错码全局锁 5 分钟；成功清零失败计数。每次请求（含窗口未开）都消耗配额。超限返回 `429` + `Retry-After`（秒）。来源 IP 经 relay 时取 `X-Forwarded-For`（仅当 TCP 对端为回环地址才信任）。
+- 命中/拒绝写入 `/diag` 日志（`pair rejected: rate limited …`、`pair failed ip=…: wrong code`、`paired client … ip=…`）。
+- 测试：`TestPairFileStoresOnlyHash`、`TestPairRateLimitPerIP`、`TestPairLockAfterTenFailures`、`TestPairXFForOnlyFromLoopback`。
+
+## 4. 诊断增强（P1-5）
+
+- `/api/v1/diag` 新增 `audio` 数组：`[{"call","enc","started_at","out_frames","out_bytes","in_frames","in_bytes","dropped"}]`，保留最近 32 个通话。
+- `audio/out`、`audio/in` 的日志行补充 `enc=`。
+
+## 5. 版本号与构建产物
+
+- 设备端：`bin/simgated-linux-arm64`（md5 `13826d046e262faec49c0dc39ff611ba`）、`bin/simgated.exe`、`bin/simgaterelay-linux-arm64`（md5 `736dbc926135cf1261f17b69f94bb866`）、`bin/simgaterelay.exe` 均已重编。
+- iOS：`MARKETING_VERSION=0.9.0`，CI build 号 = run number（本次 32），产物 `SIMGate-0.9.0-build32.ipa`。
+
+## 6. 部署记录
+
+- 旧机（有卡 60，`58db19c4`，当前 192.168.9.1 / SSH 指纹 `SHA256:JMXIY/wlQbyh8qhOnPNyl6ZqY9k/BlXKQqaMcyHuWfw`）：已运行 `install-e5.sh /tmp/simgated.v090 --backup` → `simgated 0.9.0`，`features:{audio_enc:true,hold:true,region:true,sms_delete:true}`，备份刷新为 4,146,149 字节，旧二进制备份 `/root/simgated.prev-b21d9c958cf2fe39f7cda0ae8fe46852`。
+- 新机（无卡 60）：待其重新接入（当时 192.168.9.1 被旧机占用）；同法上传 `bin/simgated-linux-arm64` 运行 `install-e5.sh --backup`。
+
+## 7. 验证清单
+
+- [x] `go vet ./...`、`go test ./...`（含 audioframe / relay / server 新用例）通过
+- [x] `node _dev/audio_v2_test.mjs` 通过（Go KAT + JS/Node 互通）
+- [x] GitHub Actions run 32 构建成功（iOS 编译通过）
+- [x] 旧机升级 0.9.0，`/api/v1/info` 出现 `audio_enc:true`
+- [ ] 旧机实测：build 32 通话（加密音频双向、回铃音、录音）；Web 控制台通话（audio_v2.js）
+- [ ] 旧机实测：`/api/v1/diag` 的 `audio[0].enc=true` 且 `out_frames/in_frames` 递增、`dropped=0`
+- [ ] 回滚：`sh /tmp/install-e5.sh --rollback`（或 `/root/simgated.prev-b21d9c95…`）
