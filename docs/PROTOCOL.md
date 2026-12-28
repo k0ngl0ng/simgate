@@ -172,7 +172,7 @@ data: {"type":"status","status":{...}}
 
 ### 4.1 加密帧（audio v2，`?enc=v2`）
 
-`/api/v1/info` 的 `features.audio_enc` 为 `true` 时，客户端在两端 URL 加 `&enc=v2`，传输加密的帧流（v0.9.0 起 Web 控制台与 iOS build 31 默认启用）；省略 `enc` 仍为旧版裸 PCM（向后兼容旧 App，仅适合可信局域网/带 TLS 的隧道）。
+`/api/v1/info` 的 `features.audio_enc` 为 `true` 时，客户端在两端 URL 加 `&enc=v2`，传输加密的帧流（v0.9.0 起 Web 控制台与 iOS build 32 默认启用）；省略 `enc` 仍为旧版裸 PCM（向后兼容旧 App，仅适合可信局域网/带 TLS 的隧道）。
 
 - 密钥：`key = HKDF-SHA256(ikm = ASCII(hex(sha256(token))), salt = "simgate-audio/v2/" + deviceID, info = "out" | "in")`，32 字节 AES-256-GCM 密钥；`out` 用于设备→客户端，`in` 用于客户端→设备。设备端只保存 `token_hash`，无需额外持久化密钥。
 - 帧格式（大端）：
