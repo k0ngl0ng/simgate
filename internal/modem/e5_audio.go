@@ -117,9 +117,16 @@ const (
 	e5SwitchCapC    = "S_VOICE_CAP_C SWITCH"
 	e5SwitchPCMPlay = "S_VOICE_PCM_P SWITCH"
 	e5MuteADCGain   = "VBC ADC2 DG Set"
-	e5MuteDAC1DG    = "VBC DAC1 DG Set"
-	e5MuteDAC1MDG   = "VBC DAC1 DSP MDG Set"
+	e5PaProfile     = "aw87xxx_profile_switch_0"
+	e5PaOff         = "3" // aw87xxx_profile_switch_0 index: 3 = Off
 )
+
+// e5MuteControl is one mixer control pinned to a value while the bridge
+// carries the call.
+type e5MuteControl struct {
+	name  string
+	value string
+}
 
 var (
 	e5PCMArgs = []string{
@@ -129,34 +136,35 @@ var (
 	}
 	e5SavedControls = []string{
 		e5SwitchCapC, e5SwitchPCMPlay,
-		e5MuteADCGain, e5MuteDAC1DG, e5MuteDAC1MDG,
+		e5MuteADCGain, e5PaProfile,
 	}
 	// e5MuteControls silence the device itself while the bridge carries the
-	// call, at the VBC rather than at the codec's board mutes:
+	// call, at points DOWNSTREAM of the AP capture tap:
 	//
-	//   VBC DAC1 DG Set + VBC DAC1 DSP MDG Set 0,0  cut the whole downlink
-	//     signal before it reaches the codec (on this board the receiver is
-	//     wired through the AOL / aw87xxx path, receiver-wiring=aol, and the
-	//     board Speaker/Earpiece Mute switches do not gate it). The AP
-	//     capture tap hw:0,9 keeps delivering PCM while DAC1 DG is 0,0
-	//     (verified on the device), because capture is taken off the VBC
-	//     downlink ahead of the codec DAC.
-	//   VBC ADC2 DG Set 0,0  is the device microphone gain into the VBC
-	//     uplink mix; the AP uplink stream from the phone is summed with the
-	//     local mic, so muting the phone alone would not silence the room.
+	//   aw87xxx_profile_switch_0 "3" (Off)  shuts the AOL amplifier that the
+	//     vendor drives as the handset transducer on this board
+	//     (receiver-wiring=aol). The vendor's own teardown sets exactly this
+	//     profile ("set profile [Off]") after a call, so taking the PA down
+	//     mid-call is a state it already knows. Nothing in the VBC downlink
+	//     is touched, so hw:0,9 keeps delivering PCM.
+	//   VBC ADC2 DG Set "0,0"  the device microphone into the VBC uplink
+	//     mix — the vendor's own mic-mute value.
 	//
-	// The board Speaker Mute / Earpiece Mute switches are deliberately NOT
-	// used: toggling them while the voice scene is being (re)applied makes
-	// the DSP switch wedge, after which hw:0,9 dies with EIO ~0.2 s after
-	// every open for the rest of the call (seen on outgoing calls opened at
-	// ringing-out: board mute on -> capture died at answer, recycle loop
-	// never recovered). The three VBC gains do not disturb the scene switch
-	// (verified across dialing -> alerting -> active with the capture tap
-	// open throughout).
-	e5MuteControls = []struct{ name, value string }{
+	// Two tempting controls are WRONG and verified so on the device:
+	//   VBC DAC1 DSP MDG Set "1,1024" / VBC_DL_MUTE "1" are the vendor's
+	//     own downlink mute (its volume=0 state), but both sit UPSTREAM of
+	//     the capture tap: with them set, hw:0,9 delivers pure silence and
+	//     the iPhone hears nothing from the far end (call 191, all-zero
+	//     PCM). They must stay "0,1024" / "0".
+	//   VBC DAC1 DG Set "0,0" does not silence the audible path (the vendor
+	//     HAL notes the DG readback changed while the call stayed loud) —
+	//     0.9.2 used it and the handset stayed audible.
+	// The board Speaker Mute / Earpiece Mute switches are NOT used: toggling
+	// them while the voice scene is applied makes the DSP switch wedge and
+	// hw:0,9 dies with EIO for the rest of the call.
+	e5MuteControls = []e5MuteControl{
 		{e5MuteADCGain, "0,0"},
-		{e5MuteDAC1DG, "0,0"},
-		{e5MuteDAC1MDG, "0,0"},
+		{e5PaProfile, e5PaOff},
 	}
 )
 
@@ -435,6 +443,9 @@ type e5Audio struct {
 	// voiceMu during one recycle killed the freshly respawned taps in turn
 	// (recAge=0.00s), looping for the rest of the call.
 	tapGen     uint64
+	// paArmed becomes true in start(), once the vendor voice scene is ready:
+	// the PA is only taken Off from then on (see activeMutesLocked).
+	paArmed    bool
 	saved      map[string]string
 	closed     chan struct{}
 	once       sync.Once
@@ -614,11 +625,33 @@ func (a *e5Audio) prepare() {
 	go a.guardMutes()
 }
 
-// setMutesLocked asserts every local-mute control in parallel. The caller
-// holds voiceMu (or is the only goroutine touching the mixer).
+// activeMutesLocked returns the mute controls that may be pinned right now.
+// The PA profile is held Off only from start() on: switching the amplifier to
+// Off while the vendor is still building the voice route (dialing / early
+// ringing-out) makes the vendor daemon's route setup fail and the audio path
+// never becomes ready (calls 192/193: "audio path not ready after 6000ms").
+// Once the scene is ready the vendor has already applied its route, and the
+// PA can be taken down. The caller holds voiceMu.
+func (a *e5Audio) activeMutesLocked() []e5MuteControl {
+	if a.paArmed {
+		return e5MuteControls
+	}
+	out := make([]e5MuteControl, 0, len(e5MuteControls))
+	for _, m := range e5MuteControls {
+		if m.name == e5PaProfile {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+// setMutesLocked asserts every local mute allowed by activeMutesLocked in
+// parallel. The caller holds voiceMu (or is the only goroutine touching the
+// mixer).
 func (a *e5Audio) setMutesLocked() {
 	var wg sync.WaitGroup
-	for _, m := range e5MuteControls {
+	for _, m := range a.activeMutesLocked() {
 		wg.Add(1)
 		go func(name, value string) {
 			defer wg.Done()
@@ -647,7 +680,9 @@ func (a *e5Audio) start() error {
 	}
 	// The vendor scene may have been applied between prepare and now (the
 	// call going active is what makes the switches usable); re-assert the
-	// mutes so the first frame is already silent on the device.
+	// mutes, now including the PA Off, so the first frame is already silent
+	// on the device.
+	a.paArmed = true
 	a.setMutesLocked()
 	if err := a.spawnLocked(); err != nil {
 		return err
@@ -671,8 +706,8 @@ func e5VoiceStamp() string {
 // guardMutes keeps the local mutes asserted while the bridge session is open.
 // The vendor voice daemon re-applies its call route on every call state change
 // (answer, hold, far-end answer, ...), which sets VBC ADC2 DG Set back to
-// 24,24 and VBC DAC1 DG Set back to 25,25; without this the device's own
-// receiver and microphone would quietly rejoin the call.
+// 24,24 and switches the aw87xxx PA back to its Receiver profile; without
+// this the device's own receiver and microphone would quietly rejoin the call.
 // status.json is rewritten by the vendor on every scene change and twice a
 // second as a heartbeat, so it is polled every 30 ms: a change triggers an
 // immediate read-back check and a short burst of follow-up checks, which keeps
@@ -715,13 +750,14 @@ func (a *e5Audio) guardMutes() {
 			a.voiceMu.Unlock()
 			return
 		}
-		names := make([]string, len(e5MuteControls))
-		for i, m := range e5MuteControls {
+		ms := a.activeMutesLocked()
+		names := make([]string, len(ms))
+		for i, m := range ms {
 			names[i] = m.name
 		}
 		got := amixerValues(names...)
 		var wg sync.WaitGroup
-		for _, m := range e5MuteControls {
+		for _, m := range ms {
 			cur, ok := got[m.name]
 			if ok && cur == m.value {
 				continue
@@ -770,10 +806,26 @@ func (a *e5Audio) spawnLocked() error {
 
 func (a *e5Audio) restoreLocked() {
 	// Order: restore local gains/mutes first, then close the PCM switches.
-	for _, m := range e5MuteControls {
-		if v, ok := a.saved[m.name]; ok && v != "" {
-			_ = amixerSet(m.name, v)
+	// The PA profile is special: if a call is still live (the bridge closed
+	// while the call itself goes on) the vendor's own Receiver profile must
+	// come back so the device can still be used on its own; if the call has
+	// ended the vendor's teardown value (Off) is left in place.
+	paRestore := e5PaOff
+	a.paArmed = false
+	if st, err := readE5VoiceState(); err == nil && st.Active && len(st.Calls) > 0 {
+		if v := a.saved[e5PaProfile]; v != "" {
+			paRestore = v
 		}
+	}
+	for _, m := range e5MuteControls {
+		v, ok := a.saved[m.name]
+		if !ok || v == "" {
+			continue
+		}
+		if m.name == e5PaProfile {
+			v = paRestore
+		}
+		_ = amixerSet(m.name, v)
 	}
 	for _, name := range []string{e5SwitchPCMPlay, e5SwitchCapC} {
 		v := "off"

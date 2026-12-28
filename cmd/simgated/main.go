@@ -24,7 +24,7 @@ import (
 	"simgate/internal/server"
 )
 
-const version = "0.9.2" // device-side version; the iOS app is versioned separately (ios/SIMGate.xcodeproj)
+const version = "0.9.3" // device-side version; the iOS app is versioned separately (ios/SIMGate.xcodeproj)
 
 func defaultPairFile() string {
 	return filepath.Join(os.TempDir(), "simgate-pair.json")

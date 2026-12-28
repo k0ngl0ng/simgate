@@ -161,18 +161,19 @@
 - 版本：iOS `MARKETING_VERSION=0.9.8`（设备端仍 0.9.1 无改动）；提交 `fb47e17`，Actions run 49（attempt 1~2 在 `xcode-27` 排队过长取消后 rerun，attempt 3 成功）；产物 `SIMGate-0.9.8-build49.ipa`（1,466,498 B，md5 `b6c914d9bffb8e291565b8886f17ba84`，`DTSDKName=iphoneos27.1`、`0.9.8/49`），Release `v0.9.8` 已上传。
 - 备注：「敲击音变成杂音」结论为手机被敲击时麦克风拾取的近满幅 2.7–3.5 kHz 短脉冲，属于物理声学事件，在窄带 8 kHz 链路中听感就是短促的“嚓/哒”。若要压低，可后续给上行加软限幅（阈值 ~0.3 FS），但不会改变音色。
 
-## 17. 设备端 v0.9.2（仅设备端，版本独立于 iOS）：通话期间设备本体麦克风/放音静音
+## 17. 设备端 v0.9.3（仅设备端，版本独立于 iOS）：通话期间设备本体静音
 
-- 现象（2026-12-28，iPhone build 49 复测）：通话接通后畅行60 本体仍在收音和发声（设备麦克风进对端 + 设备听筒/扬声器出声），用户要求“只有一段”——通话音频只走 iPhone 这一段。
-- 根因：该机 `/etc/e5/receiver-wiring`=`aol`，通话走 AOL/aw87xxx 听筒路由（`Speaker Function=on`、`aw87xxx_profile_switch_0=2`）。旧代码只设板级 `Speaker Mute=on`/`Earpiece Mute=on` 与 `VBC ADC2 DG Set=0,0`：① 板级 mute 在这条路由上切不断听筒/扬声器声音（同时它会让 DSP 在 `dialing→ringing-out` 场景切换时把 `hw:0,9` 采集弄死：实测 `Speaker Mute=on` 后 arecord 0.1–6 s 内 EIO、recycle 十几次不恢复）；② 设备下行放音真正经过 `VBC DAC1 DG Set`/`VBC DAC1 DSP MDG Set`，且厂商守护每次通话状态变化都会把它们改回 `25,25` / `0,1024`（连同 `VBC ADC2 DG Set=24,24`），而旧 guard 250 ms 轮询有窗口、且 `OpenAudio` 等场景就绪前完全没有静音。
-- 修复（`internal/modem/e5_audio.go`，`cmd/simgated/main.go` 版本 `0.9.2`）：
-  - 静音项改为三项 VBC 增益：`VBC ADC2 DG Set=0,0`（设备麦克风）、`VBC DAC1 DG Set=0,0`、`VBC DAC1 DSP MDG Set=0,0`（设备下行放音）；删除 `Speaker Mute`/`Earpiece Mute` 设置。
-  - `OpenAudio` 构造 `e5Audio` 后立即 `prepare()`：保存原值 → 并发写入三项静音 → 记 `mutes asserted saved=…` → 启动 `guardMutes()`；等场景就绪、失败、取消等所有退出路径都 `Close()` 恢复。
-  - `guardMutes()`：30 ms ticker 检测 `/run/e5-voice-audio/status.json` 变更戳（`e5VoiceStamp` = mtime+size），并每 250 ms 兜底校验；用新增 `amixerValues()` 一次 `amixer contents` 读出全部控件值，只对偏离目标值的控件重压并记 `guard: re-applied <name>=<value> (was "<old>")`，无差异不写日志（避免 0.5 s 心跳刷屏）。
-  - `setMutesLocked()`/`restoreLocked()`/`recycle()` 改为读写 `e5MuteControls` 三项；`start()` 仍只把 `S_VOICE_CAP_C SWITCH`/`S_VOICE_PCM_P SWITCH` 置 on 并起 taps。
-  - `go vet ./...`、`go test ./...` 通过；产物 `bin/simgated-linux-arm64`（9,240,736 B，md5 `18424b4456ad9b48a3887cc2c80b7304`）。
-- 实测（设备 v0.9.2，`/api/v1/info` version=0.9.2；外呼 10086，PC 经 LAN 拉流）：
-  - call 189：`audio#3 call=189 mutes asserted saved=map[… VBC ADC2 DG Set:24,24 VBC DAC1 DG Set:25,25 VBC DAC1 DSP MDG Set:0,1024]` → `path ready dir=outgoing state=ringing-out (+5525ms)` → `opened (+5613ms)`/200 → `first downlink PCM 1280B` → 接通时 `guard: re-applied VBC DAC1 DSP MDG Set=0,0 (was "0,1024")`、`guard: re-applied VBC DAC1 DG Set=0,0 (was "25,25")` → 上行 16000 B ok → `closing: read=229120B write=16000B stalls=0`、`closed in 99ms`；静音期间 `hw:0,9` 采集不断（RMS 3–7k 正常语音）。
-  - 对照实验：`VBC DAC1 DG/MDG=0,0` 时 `hw:0,9` 采集仍持续有 PCM → 静音下行动路不影响手机侧音频；断开三项后挂断，混音器恢复 24,24 / 25,25 / 0,1024。`VBC ADC2 DG Set` 在场景切换时厂商未改回（未见 re-apply 行），且仍在 guard 校验清单内。
-  - 设备端升级：`install-e5.sh /tmp/simgated.new --backup`，旧二进制备份 `/root/simgated.prev-dc35336b9556d91152c3a3a77b10f928`（0.9.1）；安装后空闲混音器手动复位 `S_VOICE_CAP_C/PCM_P SWITCH=off`、板级 Mute=off。
-- 待验证：iPhone（build 49）实机外呼/来电接听复测，确认畅行60 本体不再发声、不再拾音（对端只听到 iPhone 麦克风），且双向语音正常；若仍有杂音（用户反馈“感觉还是有”），需按“听筒 / 对端 / 录音”区分来源并用「设置 → 通话音频 → 导出日志」的 `.txt` 定位。
+- 现象（2026-12-28，iPhone build 49）：接通后畅行60 本体仍在收音和发声；0.9.2 的静音方案实测无效（用户反馈设备直接外放），要求“只有一段”——通话音频只走 iPhone。
+- 根因（逐项实测）：
+  - 0.9.2 把 `VBC DAC1 DG Set`=0,0、`VBC DAC1 DSP MDG Set`=0,0、`VBC ADC2 DG Set`=0,0 当静音：前两项不是静音——MDG 第一字段才是 mute 位（`1,1024` 才是厂商的静音值，`0,0` 反而清掉 mute 位），`VBC DAC1 DG Set` 只是增益索引（厂商 HAL 备注 “DG readback changed while the call stayed loud”）。所以 call 190 里驱动确实被写成了 0/0，听筒却照样响。
+  - 厂商真正的下行静音（`VBC DAC1 DSP MDG Set`="1,1024" + `VBC_DL_MUTE`="1"）不能用：call 191 实测二者都在 AP 采集抽头 `hw:0,9` 上游，设上之后 `hw:0,9` 输出全零（14 s 146 KB 全 0），iPhone 侧下行会断。
+  - 板级 `Speaker Mute`/`Earpiece Mute` 仍不可用：会卡死 DSP 采集（EIO）。
+  - 功放 `aw87xxx_profile_switch_0`（听筒/外放共用 AOL 功放）置 Off(3) 能静音且不碰 VBC 链路，但**只能在语音场景就绪（start）之后**关：call 192/193 在拨号期（prepare）就关，厂商路由建立失败，`audio path not ready after 6000ms`。
+- 修复（`internal/modem/e5_audio.go`，`cmd/simgated/main.go` 版本 `0.9.3`）：
+  - `e5MuteControls` = `VBC ADC2 DG Set`=0,0（厂商的麦克风静音值）+ `aw87xxx_profile_switch_0`=3（Off，厂商通话结束本就会置的值）。
+  - `prepare()` 只压麦克风静音；`start()` 在 `S_VOICE_CAP_C`/`S_VOICE_PCM_P` 置 on 后 `paArmed=true` 再 `setMutesLocked()`（含功放 Off）；`activeMutesLocked()` 在未 `paArmed` 前跳过功放，guard 同步跳过。
+  - `restoreLocked()`：通话仍在（`status.json` active 且有 calls）恢复厂商原功放 profile，通话已结束则保持 Off；`VBC ADC2 DG Set` 按保存值恢复。
+  - 删除 `VBC DAC1 DG Set`/`VBC DAC1 DSP MDG Set`/`VBC_DL_MUTE` 的静音项与保存项（不再触碰）；`go vet ./...`、`go test ./...` 通过；产物 `bin/simgated-linux-arm64`（9,240,736 B，md5 `75875a72674c7e38a8dabcc536320c0a`）。
+- 实测（设备 0.9.3，call 196，外呼 10086，PC 经 LAN 拉流）：`mutes asserted saved=map[… VBC ADC2 DG Set:24,24 aw87xxx_profile_switch_0:2]` → `path ready dir=outgoing state=ringing-out (+3992ms)` → `opened (+4069ms)` → `first downlink PCM 1280B`；内核日志 17:39:43 `aw87xxx_profile_switch_put: set profile [Off]`、`VBC_DG_ADC2 l:00`，此后到 17:39:56 挂断前无 `Receiver` 重设、无 `guard: re-applied`；下行 PCM RMS 3–6k、peak 11–16k 持续正常（功放 Off 不影响 `hw:0,9` 采集）。挂断后 `VBC ADC2 DG Set` 恢复 24,24、`aw87xxx_profile_switch_0=3`（Off）、`VBC_DL_MUTE=0`、`DSP MDG=0,1024`，空闲稳定。
+- 说明：中途 0.9.3 的一次中间构建曾用 `VBC_DL_MUTE`/MDG 静音（call 191）导致下行全零并留下 `VBC_DL_MUTE=1`，已手工复位 `VBC_DL_MUTE=0` 后重装最终版；设备端备份：`/root/simgated.prev-…` 保留 0.9.2/0.9.3 中间版，安装器已刷新 `/etc/e5/simgate-backup.tar.gz`。
+- 待验证：iPhone（build 49）实机外呼/来电接听复测：畅行60 本体彻底无声、不拾音（功放已 Off + 麦克风 ADC2=0,0），对端只听到 iPhone 麦克风，iPhone 侧双向语音正常；若仍有杂音请区分来源（听筒/对端/录音）并用「设置 → 通话音频 → 导出日志」的 `.txt`。

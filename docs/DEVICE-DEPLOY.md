@@ -47,7 +47,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/simgated.new ./
 ```
 
 - 架构：畅行60 是 `aarch64_generic`（`uname -m` = `aarch64`）。
-- **版本号**：`cmd/simgated/main.go` 的 `const version` 是设备端版本，**独立于** iOS 工程的 `MARKETING_VERSION`（两项各走各的序列：当前设备端 `0.9.2`，iOS `0.9.8`）。升级后别只看文件 md5 判断新旧——md5 会随 Go 工具链/构建环境变化，**以设备上 `simgated version` 与 `/api/v1/info` 的 `"version"` 为准**。
+- **版本号**：`cmd/simgated/main.go` 的 `const version` 是设备端版本，**独立于** iOS 工程的 `MARKETING_VERSION`（两项各走各的序列：当前设备端 `0.9.3`，iOS `0.9.8`）。升级后别只看文件 md5 判断新旧——md5 会随 Go 工具链/构建环境变化，**以设备上 `simgated version` 与 `/api/v1/info` 的 `"version"` 为准**。
 - 不要拿 `make linux-arm64` 的产物直接比对：那条带 `-ldflags="-s -w"`，体积更小、md5 与上面的命令不同，功能一样，混用会让"md5 对不对"失去意义。**统一用上面这条命令**。
 
 ## 2. 上传到设备（PC → 设备）
@@ -193,13 +193,13 @@ sh /tmp/install-e5.sh /tmp/simgated.new --backup
 
 ```sh
 # 版本与进程（应只有一个 simgated）
-/usr/bin/simgated version                 # 期望: simgated 0.9.2
+/usr/bin/simgated version                 # 期望: simgated 0.9.3
 pidof simgated
 md5sum /usr/bin/simgated                   # 与上传时打印的 md5 一致
 
 # API 自检
 wget -qO- "http://127.0.0.1:8080/api/v1/info?nc=$RANDOM"
-# 期望: {"audio":true,"backend":"e5","features":{…,"audio_enc":true,"idempotency":true},"https":"8443","name":"…","paired":…,"version":"0.9.2"}
+# 期望: {"audio":true,"backend":"e5","features":{…,"audio_enc":true,"idempotency":true},"https":"8443","name":"…","paired":…,"version":"0.9.3"}
 
 # 日志无启动错误
 logread -e simgated | tail -20
@@ -222,7 +222,7 @@ path ready dir=outgoing state=ringing-out (+0ms)
 200 sent at +8x ms
 ```
 
-以及 `stalls=0`、没有 `recycle(...)`。拨 10086/10010 时响铃期 `downlink` 约 0.1 s 内 200 并带 RMS 非零的采样段；通话中看混音器（`amixer`）应保持 `VBC ADC2 DG Set=0,0`、`VBC DAC1 DG Set=0,0`、`VBC DAC1 DSP MDG Set=0,0`，同时 `Speaker Mute=off`、`Earpiece Mute=off`（不要开板级 mute）；通话状态切换后 diag 里应能看到 `guard: re-applied VBC DAC1 DG Set=0,0 (was "25,25")` / `guard: re-applied VBC DAC1 DSP MDG Set=0,0 (was "0,1024")`；挂断后三项增益恢复原值（24,24 / 25,25 / 0,1024）。
+以及 `stalls=0`、没有 `recycle(...)`。拨 10086/10010 时响铃期 `downlink` 约 0.1 s 内 200 并带 RMS 非零的采样段；通话中看混音器（`amixer`）应保持 `VBC ADC2 DG Set=0,0` 与 `aw87xxx_profile_switch_0=3`（Off），而 `VBC DAC1 DSP MDG Set=0,1024`、`VBC_DL_MUTE=0`、`Speaker Mute=off`、`Earpiece Mute=off` 保持厂商值（下行静音控件会把采集也静掉，不要动）；内核日志能看到 `aw87xxx_profile_switch_put: set profile [Off]`，diag 在下行/上行正常时没有 `guard: re-applied`。挂断后 `VBC ADC2 DG Set` 恢复 24,24、功放保持 Off。
 
 ## 7. 容易踩的坑
 
