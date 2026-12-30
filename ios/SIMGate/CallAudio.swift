@@ -99,6 +99,12 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     /// Adaptive downlink gain state (guarded by downLock).
     private var dlEnv: Float = 0
     private var dlGain: Float = 2.0
+    /// Mirror of `speakerOn` for the downlink queue (guarded by downLock).
+    /// While the session stays in `.voiceChat` the output level scales with
+    /// the phone-call volume, whose ceiling is far below media volume — the
+    /// speaker toggle was barely audible. Speaker mode therefore raises the
+    /// adaptive target and the gain ceiling (~+6 dB).
+    private var dlSpeakerBoost = false
     /// Downlink jitter buffer (guarded by downLock): the device streams 8 kHz
     /// PCM in 40 ms chunks, so scheduling each chunk the moment it arrives
     /// leaves only 40-80 ms of playout cushion — any Wi-Fi/device hiccup
@@ -557,6 +563,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         speakerRepairCount = 0
         micRepairAttempts = 0
         speakerOn = false
+        setSpeakerBoost(false)
         isMuted = false
         micLock.lock()
         mutedFlag = false
@@ -576,6 +583,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         // flags otherwise stay latched from the previous call and make
         // prewarm configure the session for the wrong route.
         speakerOn = false
+        setSpeakerBoost(false)
         isMuted = false
         speakerRepairCount = 0
         micLock.lock()
@@ -893,9 +901,18 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         note("muted=\(on ? 1 : 0)")
     }
 
+    /// Publish the speaker choice to the downlink queue's gain logic
+    /// (guarded by downLock; called on the main actor).
+    private func setSpeakerBoost(_ on: Bool) {
+        downLock.lock()
+        dlSpeakerBoost = on
+        downLock.unlock()
+    }
+
     @MainActor
     func setSpeaker(_ on: Bool) {
         speakerOn = on
+        setSpeakerBoost(on)
         speakerRepairCount = 0
         note("setSpeaker(\(on ? 1 : 0)) eng=\(engine != nil ? 1 : 0) running=\(engine?.isRunning == true ? 1 : 0) streaming=\(isStreaming ? 1 : 0) route=[\(Self.routeSummary())] " + Self.sessionSummary())
         guard engine != nil else {
@@ -914,6 +931,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     @MainActor
     private func applySpeakerRoute(reason: String) {
         let want = speakerOn
+        setSpeakerBoost(want)
         speakerRequestGen += 1
         let gen = speakerRequestGen
         let session = AVAudioSession.sharedInstance()
@@ -1462,7 +1480,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             case .record: cat = "rec"
             default: cat = s.category.rawValue
             }
-            statLine = "dl \(dlBytes)B/\(dlChunks)ch pending=\(pendingDownFrames)f q=\(dlQueue.count)f drop=\(dlDropped)f peak=\(dlPeak) gain=\(String(format: "%.1f", dlGain)) eng=\(eng) play=\(ply) sr=\(Int(s.sampleRate)) route=\(route) cat=\(cat)"
+            statLine = "dl \(dlBytes)B/\(dlChunks)ch pending=\(pendingDownFrames)f q=\(dlQueue.count)f drop=\(dlDropped)f peak=\(dlPeak) gain=\(String(format: "%.1f", dlGain)) spk=\(dlSpeakerBoost ? 1 : 0) eng=\(eng) play=\(ply) sr=\(Int(s.sampleRate)) route=\(route) cat=\(cat)"
             dlStatAt = now
             dlPeak = 0
         }
@@ -1507,7 +1525,16 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         downLock.lock()
         if rms > 0.004 {
             dlEnv = max(rms, dlEnv * 0.90)
-            let target = min(6.0, max(1.0, 0.16 / max(dlEnv, 0.004)))
+            // Earpiece aims for a quiet-safe ~0.16 FS. The speaker toggle
+            // used to change the route only: the `.voiceChat` output still
+            // scaled with the phone-call volume, whose maximum sits well
+            // below media volume, so "speaker on" was barely louder than the
+            // earpiece. With the speaker selected raise the target (~+6 dB)
+            // and let the gain ceiling stretch to 14x for quiet speech; the
+            // tanh soft limiter still catches peaks.
+            let targetRms: Float = dlSpeakerBoost ? 0.32 : 0.16
+            let maxGain: Float = dlSpeakerBoost ? 14.0 : 6.0
+            let target = min(maxGain, max(1.0, targetRms / max(dlEnv, 0.004)))
             dlGain += (target - dlGain) * 0.35
         }
         let gain = dlGain
