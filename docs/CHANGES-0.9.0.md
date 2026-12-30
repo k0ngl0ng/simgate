@@ -177,3 +177,15 @@
 - 实测（设备 0.9.3，call 196，外呼 10086，PC 经 LAN 拉流）：`mutes asserted saved=map[… VBC ADC2 DG Set:24,24 aw87xxx_profile_switch_0:2]` → `path ready dir=outgoing state=ringing-out (+3992ms)` → `opened (+4069ms)` → `first downlink PCM 1280B`；内核日志 17:39:43 `aw87xxx_profile_switch_put: set profile [Off]`、`VBC_DG_ADC2 l:00`，此后到 17:39:56 挂断前无 `Receiver` 重设、无 `guard: re-applied`；下行 PCM RMS 3–6k、peak 11–16k 持续正常（功放 Off 不影响 `hw:0,9` 采集）。挂断后 `VBC ADC2 DG Set` 恢复 24,24、`aw87xxx_profile_switch_0=3`（Off）、`VBC_DL_MUTE=0`、`DSP MDG=0,1024`，空闲稳定。
 - 说明：中途 0.9.3 的一次中间构建曾用 `VBC_DL_MUTE`/MDG 静音（call 191）导致下行全零并留下 `VBC_DL_MUTE=1`，已手工复位 `VBC_DL_MUTE=0` 后重装最终版；设备端备份：`/root/simgated.prev-…` 保留 0.9.2/0.9.3 中间版，安装器已刷新 `/etc/e5/simgate-backup.tar.gz`。
 - 待验证：iPhone（build 49）实机外呼/来电接听复测：畅行60 本体彻底无声、不拾音（功放已 Off + 麦克风 ADC2=0,0），对端只听到 iPhone 麦克风，iPhone 侧双向语音正常；若仍有杂音请区分来源（听筒/对端/录音）并用「设置 → 通话音频 → 导出日志」的 `.txt`。
+
+## 18. v0.9.9（build 51，仅 iOS）：免提（扬声器）响度提升
+
+- 现象（2026-12-30，用户反馈）：开免提（扬声器）后声音不够大，和媒体音量差距太大，一时分不清免提有没有打开——切换前后变化太小。
+- 根因：通话会话一直是 `playAndRecord + .voiceChat`（为了 AEC 回声消除），`overrideOutputAudioPort(.speaker)` 只换路由、不换音量通道：`.voiceChat` 下系统按「通话音量」而不是「媒体音量」定输出上限，而通话音量的最大值明显低于媒体音量；同时下行自适应增益是按听筒调校的（目标 RMS≈0.16 FS、上限 6×，日志里常已到 `gain=5.5/6.0`），到了扬声器也仍是这一档响度。路由本身没问题（`route=Speaker`、有声音），是系统+数字两层音量都按听筒档位走。
+- 修复（`ios/SIMGate/CallAudio.swift`，`MARKETING_VERSION=0.9.9`）：
+  - 新增 `dlSpeakerBoost`（downLock 保护，镜像 `speakerOn`），`setSpeaker`/`applySpeakerRoute` 同步，`stop`/`prewarm` 复位。
+  - 下行自适应增益：扬声器下目标 RMS 0.16→0.32、增益上限 6×→14×（约 +6 dB，tanh 软限幅保留）；听筒维持原值。会话仍是 `.voiceChat`，AEC 与路由校验逻辑未动。
+  - `dl` 诊断行新增 `spk=0/1`，便于对照 `gain` 验证。
+  - 提交 `028dccf`，Actions run 51 成功；产物 `SIMGate-unsigned-ipa/SIMGate-0.9.9-build51.ipa`（1,467,595 B，md5 `3f24c487d82ec7839125dbb9888d4a15`，`DTSDKName=iphoneos27.1`、`0.9.9/51`）。
+- 说明：免提的最大响度仍受 iOS「通话音量」上限约束（通话中按音量键调的是通话音量，不是媒体音量）；数字增益抬约 6 dB 后应明显比听筒大。若仍不够，下一步可试免提时切 `.default` mode 走媒体音量通道（需实机验证 AEC 回声）。
+- 待验证：iPhone 装 build 51 外呼/接听，对比听筒↔免提响度、确认无回声/破音；日志 `dl` 行在 `spk=1` 时 `gain` 应明显抬高（可达 6–14）。
