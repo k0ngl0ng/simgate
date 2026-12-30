@@ -40,7 +40,20 @@ final class AppModel: ObservableObject {
     @Published var sms: [SMS] = []
     @Published var calls: [Call] = []
     @Published var focusCall: Call?
-    @Published var callScreenPresented = false
+    @Published var callScreenPresented = false {
+        didSet {
+            if oldValue && !callScreenPresented { lastCallScreenClosedAt = Date() }
+        }
+    }
+    /// A call that just ended locally. It stays on screen for a short
+    /// "通话已结束" beat before the call screen is dismissed: the device takes
+    /// ~2 s to confirm a hang-up, and without a visible end state a second
+    /// tap landed on the dialer underneath (its call button sits exactly
+    /// where the red hang-up button was) and redialed.
+    @Published var endingCall: Call?
+    /// When the call screen last closed; the dialer ignores its call button
+    /// for a short window after that (same mis-tap guard).
+    var lastCallScreenClosedAt: Date?
     @Published var history: [HistoryEntry] = []
     @Published var lastError: String?
 
@@ -129,7 +142,9 @@ final class AppModel: ObservableObject {
     /// screen (and tear down the audio that just started) before the device
     /// acknowledges the answer.
     private var answeredAt: [String: Date] = [:]
-    private var hangingUpIDs: Set<String> = []
+    /// Calls whose hang-up request is in flight (drives the "正在挂断…" state).
+    @Published private(set) var hangingUpIDs: Set<String> = []
+    private var endingTask: Task<Void, Never>?
 
     private var isAppActive = true
     /// CallKit reports waiting for the system's accept/refuse callback, plus
@@ -879,7 +894,15 @@ final class AppModel: ObservableObject {
             dtmfError = nil
         }
         focusCall = newFocus
-        callScreenPresented = newFocus != nil
+        if newFocus != nil {
+            if endingCall != nil {
+                endingCall = nil
+                endingTask?.cancel()
+            }
+            callScreenPresented = true
+        } else if endingCall == nil {
+            callScreenPresented = false
+        }
 
         // Ringtone / incoming-call UI lifecycle
         if let f = newFocus, f.state == "ringing", f.dir == "in" {
@@ -1401,29 +1424,34 @@ final class AppModel: ObservableObject {
         Notifier.shared.cancelIncomingCall(id)
         calls.removeAll { $0.id == id }
         applyCalls(calls)
-        hangup(id)
+        hangup(id, linger: false)
     }
 
     /// Hang up a call. Idempotent and optimistic: tapping twice, or hanging up
     /// a call that already ended on the network, succeeds instead of showing
     /// an error popup; the call leaves the screen as soon as the request is
     /// accepted.
-    func hangup(_ id: String) {
+    func hangup(_ id: String, linger: Bool = true) {
+        guard !hangingUpIDs.contains(id) else { return }
+        // Immediate acknowledgement: mark the call as hanging up before the
+        // request leaves, so the button turns into "正在挂断…" at once and
+        // cannot be tapped again while the device (~2 s in mmcli --hangup)
+        // works on it.
+        hangingUpIDs.insert(id)
         CallKitBridge.shared.endCall(callID: id)
         guard let api else {
+            hangingUpIDs.remove(id)
             clearLocalCall(id)
             return
         }
-        guard !hangingUpIDs.contains(id) else { return }
-        hangingUpIDs.insert(id)
         Task {
             defer { self.hangingUpIDs.remove(id) }
             do {
                 try await api.hangup(id: id)
-                self.clearLocalCall(id)
+                self.clearLocalCall(id, linger: linger)
             } catch {
                 if Self.isCallGoneError(error) {
-                    self.clearLocalCall(id)
+                    self.clearLocalCall(id, linger: linger)
                 } else {
                     self.lastError = "挂断失败：\(Self.shortError(error))"
                 }
@@ -1433,7 +1461,7 @@ final class AppModel: ObservableObject {
 
     /// Remove a call locally and record it in history (used when the call is
     /// known to be over: hangup succeeded, or the device says it is gone).
-    private func clearLocalCall(_ id: String) {
+    private func clearLocalCall(_ id: String, linger: Bool = false) {
         CallKitBridge.shared.endCall(callID: id)
         answeredAt.removeValue(forKey: id)
         if ringingCallID == id {
@@ -1441,11 +1469,31 @@ final class AppModel: ObservableObject {
             ringer.stop()
         }
         Notifier.shared.cancelIncomingCall(id)
-        if let c = callInfoMap[id] ?? calls.first(where: { $0.id == id }) {
+        let ended = callInfoMap[id] ?? calls.first(where: { $0.id == id })
+        let stillLive = calls.contains { $0.id == id }
+        if let c = ended {
             finishCall(c)
+            if linger, stillLive {
+                endingCall = c
+                scheduleEndingDismiss(c.id)
+            }
         }
         calls.removeAll { $0.id == id }
         applyCalls(calls)
+    }
+
+    /// Keep the "通话已结束" beat on screen briefly, then dismiss the call
+    /// screen. Cancelled if a new call takes focus first.
+    private func scheduleEndingDismiss(_ id: String) {
+        endingTask?.cancel()
+        endingTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard let self, !Task.isCancelled else { return }
+            if self.endingCall?.id == id, self.focusCall == nil {
+                self.endingCall = nil
+                self.callScreenPresented = false
+            }
+        }
     }
 
     // MARK: - Pairing
@@ -1496,6 +1544,8 @@ final class AppModel: ObservableObject {
             historyRecorded = []
             declinedIDs = []
             answeredAt = [:]
+            endingCall = nil
+            endingTask?.cancel()
             knownSMSIDs = []
             smsInitialized = false
             audioCallID = nil
@@ -1522,6 +1572,8 @@ final class AppModel: ObservableObject {
         for c in calls { CallKitBridge.shared.endCall(callID: c.id) }
         if let id = ringingCallID { CallKitBridge.shared.endCall(callID: id) }
         hangingUpIDs = []
+        endingCall = nil
+        endingTask?.cancel()
         keepAlive.disable()
         keepAlive.enabled = keepAliveEnabled
 

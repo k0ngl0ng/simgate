@@ -148,7 +148,8 @@ struct KeypadView: View {
                 .frame(width: size, height: size)
                 .background(Circle().fill(Color.green.opacity(number.isEmpty ? 0.45 : 1)))
         }
-        .disabled(number.isEmpty)
+        .buttonStyle(PressableButtonStyle())
+        .disabled(number.isEmpty || coolingDown)
         .accessibilityLabel("拨打")
     }
 
@@ -181,11 +182,20 @@ struct KeypadView: View {
             .frame(width: size, height: size)
             .background(Circle().fill(Color(uiColor: .secondarySystemFill)))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableButtonStyle())
         .accessibilityLabel(Text(letters.isEmpty ? digit : "\(digit), \(letters)"))
     }
 
+    /// True right after the call screen closed: the call button sits where
+    /// the red hang-up button was, so a second "did it hang up?" tap must
+    /// not redial (see AppModel.lastCallScreenClosedAt).
+    private var coolingDown: Bool {
+        guard let t = model.lastCallScreenClosedAt else { return false }
+        return Date().timeIntervalSince(t) < 1.0
+    }
+
     private func call() {
+        guard !coolingDown else { return }
         let num = number.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !num.isEmpty else { return }
         number = ""

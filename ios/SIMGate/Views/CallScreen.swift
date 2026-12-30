@@ -1,6 +1,18 @@
 import SwiftUI
 import UIKit
 
+/// Immediate press feedback (slight shrink + dim) for the round call
+/// controls. `.plain` shows nothing while a finger is down, which made taps
+/// feel laggy on top of the device's own ~1-2 s command latency.
+struct PressableButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.92 : 1)
+            .opacity(configuration.isPressed ? 0.72 : 1)
+            .animation(.easeOut(duration: 0.10), value: configuration.isPressed)
+    }
+}
+
 // MARK: - Carrier / signal badge
 
 /// Five-step cellular signal bars (0...5) used by the dialer and call screens.
@@ -86,6 +98,8 @@ struct CallScreen: View {
                         }
                     }
                 }
+            } else if let ended = model.endingCall {
+                endedView(ended)
             }
         }
         .interactiveDismissDisabled(true)
@@ -239,16 +253,53 @@ struct CallScreen: View {
             }
 
             Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 model.hangup(call.id)
             } label: {
-                circle(symbol: "phone.down.fill", color: Color.red, size: 72)
+                if model.hangingUpIDs.contains(call.id) {
+                    VStack(spacing: 6) {
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                            .tint(.white)
+                            .frame(width: 72, height: 72)
+                            .background(Circle().fill(Color.red.opacity(0.55)))
+                        Text("正在挂断…")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(.white.opacity(0.85))
+                    }
+                } else {
+                    circle(symbol: "phone.down.fill", color: Color.red, size: 72)
+                }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(PressableButtonStyle())
+            .disabled(model.hangingUpIDs.contains(call.id))
             .padding(.top, keypadVisible ? 10 : 28)
             .padding(.bottom, 40)
-            .accessibilityLabel("挂断")
+            .accessibilityLabel(model.hangingUpIDs.contains(call.id) ? "正在挂断" : "挂断")
         }
         .padding(.horizontal, 20)
+    }
+
+    /// Shown for a short beat after a call ended (see AppModel.endingCall):
+    /// gives the hang-up tap an unmistakable result and shields the dialer
+    /// underneath from a second, reflexive tap.
+    private func endedView(_ call: Call) -> some View {
+        VStack(spacing: 14) {
+            Spacer()
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 46, weight: .semibold))
+                .foregroundColor(.white.opacity(0.85))
+            Text("通话已结束")
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundColor(.white)
+            Text(model.displayName(for: call.number))
+                .font(.system(size: 15))
+                .foregroundColor(.white.opacity(0.65))
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture {}
     }
 
     // MARK: - Controls
@@ -331,7 +382,7 @@ struct CallScreen: View {
             }
             .opacity(enabled ? 1 : 0.38)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableButtonStyle())
         .disabled(!enabled)
         .accessibilityLabel(Text(title))
     }
@@ -355,7 +406,7 @@ struct CallScreen: View {
                             .foregroundColor(.white.opacity(0.7))
                             .frame(width: 34, height: 34)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressableButtonStyle())
                     .accessibilityLabel("删除")
                 }
             }
@@ -404,7 +455,7 @@ struct CallScreen: View {
             .background(Circle().fill(Color.white.opacity(0.14)))
             .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableButtonStyle())
         .disabled(call.state != "active")
         .opacity(call.state == "active" ? 1 : 0.4)
         .accessibilityLabel(Text(letters.isEmpty ? digit : "\(digit), \(letters)"))
@@ -426,7 +477,7 @@ struct CallScreen: View {
             .padding(.vertical, 7)
             .background(Capsule().fill(Color.white.opacity(0.12)))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableButtonStyle())
     }
 
     // MARK: - Pieces
@@ -463,7 +514,7 @@ struct CallScreen: View {
                     .foregroundColor(.white.opacity(0.72))
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableButtonStyle())
         .scaleEffect(pulsing ? (pulse ? 1.05 : 1.0) : 1.0)
         .animation(pulsing ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : nil, value: pulse)
     }
