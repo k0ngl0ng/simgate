@@ -30,6 +30,7 @@ SIMGate 是把商用方案（如 AeroSIM 5G 的「服务封包」）用公开协
 - **通话控制**：拨号、接听、挂断、来电/去电状态（`ATD/ATA/ATH/AT+CLCC`）
 - **通话双向语音**：8 kHz 单声道 S16LE PCM，经 HTTP 流式双向传输，在手机浏览器里用听筒/麦克风；e5 后端实测可用（见下文）
 - **手机来电铃声**：无 SIM 卡的手机只要开着页面（PWA），来电即振铃 + 振动 + 弹到通话页
+- **来电 Web Push（设备端 0.9.4）**：`simgated` 自生成 VAPID 密钥（`/etc/simgate/webpush/`），用标准库实现 RFC 8030/8291/8292（aes128gcm + ES256 VAPID）直推浏览器推送服务；主屏 PWA（需 HTTPS 信任设备 CA）在页面未打开时也能弹出「来电 · 号码」系统通知，点通知会打开页面并切到电话页。API：`GET /api/v1/push/key`、`POST /api/v1/push/subscribe|unsubscribe|test`；「设备」页有「开启通知 / 发送测试 / 关闭通知」。不需要付费开发者账号，也不需要额外服务器
 - **自带本地 HTTPS**：设备自动生成 ECDSA 本地 CA 与服务器证书，监听 `:8443`，iPhone 安装并信任证书后即可用麦克风，无需外网/VPS
 - **配对与鉴权**：6 位配对码（120 秒有效、一次性）+ 每客户端独立 Bearer Token（只存 SHA-256）
 - **局域网发现**：mDNS / Bonjour `_simgate._tcp`（可选）
@@ -140,6 +141,7 @@ simgated -modem e5 -listen 0.0.0.0:8080 -state /etc/simgate -name "Changxing-60"
 
 使用方式（默认局域网、无中继，`relay=disabled`）：
 - **来电**：设备收到来电后，已打开页面的手机会响铃（WebAudio 蜂鸣 + 振动，页面自动切到通话页，SSE 断线时 5s 轮询兜底），点「接听」即可；挂断/结束后铃声停止。
+- **页面未打开时的来电通知**：把 HTTPS 页面「添加到主屏幕」→ 从主屏图标打开 → 「设备」页点「开启通知」（iOS 16.4+ 主屏 Web App 的 Web Push，需要已信任 `SIMGate Local CA`）；之后页面关闭/未打开时来电会收到系统推送通知，点开即可接听。
 - **拨号/接听**：第一次点按即预先解锁 `AudioContext` 和麦克风（须在用户手势内）；通话 `active` 后自动开始双向语音，也可用「音频」按钮开关。
 - 通话期间设备本机听筒/喇叭被静音，声音只在手机端；挂断后混音器恢复原值。
 - `GET /api/v1/info` 返回 `"audio": true`（e5 有 `arecord/aplay/amixer` 时）、`"https": "8443"`；若在纯 HTTP 下打开，页面会提示去 `/setup` 装证书。

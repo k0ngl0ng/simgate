@@ -192,6 +192,16 @@
           <p class="tiny">移除后需要重新配对。配对码：在设备终端执行 <code>simgated pair</code>。</p>
         </div>
         <div class="card">
+          <h3>来电推送（Web Push）</h3>
+          <p class="tiny" id="push-state">检查中…</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn primary sm" id="push-enable" type="button">开启通知</button>
+            <button class="btn ghost sm" id="push-test" type="button">发送测试</button>
+            <button class="btn ghost sm" id="push-disable" type="button">关闭通知</button>
+          </div>
+          <p class="tiny">需把本页添加到主屏幕、从主屏图标打开，并信任设备证书（HTTPS）。开启后在页面关闭时来电也会弹通知。</p>
+        </div>
+        <div class="card">
           <h3>关于</h3>
           <dl class="kv">
             <dt>版本</dt><dd id="dev-version">—</dd>

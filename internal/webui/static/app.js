@@ -146,6 +146,10 @@ async function enterMain() {
   NET.online = true; NET.retryAt = 0; renderNet();
   await refreshAll();
   connectEvents();
+  // Opened from a Web Push notification (?call=<id>): jump to the call tab so
+  // the incoming/active call card and answer button are right there.
+  if (new URLSearchParams(location.search).get('call')) switchTab('call');
+  refreshPushState();
   S.timers.push(setInterval(() => { if (!document.hidden && S.token && NET.online) refreshStatus(); }, 5000));
   S.timers.push(setInterval(() => { if (!document.hidden && S.token && NET.online) refreshSMS(); }, 15000));
 }
@@ -937,8 +941,112 @@ function switchTab(view) {
   ['status', 'sms', 'call', 'device'].forEach(v => $('view-' + v).classList.toggle('hidden', v !== view));
 }
 
+/* ---------------------------------------------------------------- web push */
+const PUSH = { reg: null, sub: null };
+
+function b64uToU8(s) {
+  s = String(s).replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  const raw = atob(s);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+function pushSupported() {
+  return ('serviceWorker' in navigator) && ('PushManager' in window) && !!window.isSecureContext;
+}
+function pushStandalone() {
+  return (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+}
+
+async function refreshPushState() {
+  const el = $('push-state'); if (!el) return;
+  if (!window.isSecureContext) {
+    el.textContent = '需要 HTTPS 安全连接（信任设备证书后用 https 打开本页）';
+    return;
+  }
+  if (!pushSupported()) {
+    el.textContent = '此浏览器不支持 Web Push';
+    return;
+  }
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    const sub = reg ? await reg.pushManager.getSubscription() : null;
+    PUSH.reg = reg; PUSH.sub = sub;
+    if (sub) {
+      el.textContent = '已开启：来电时即使本页未打开也会弹通知' + (pushStandalone() ? '' : '（提示：添加到主屏幕后更可靠）');
+    } else if (!pushStandalone()) {
+      el.textContent = '未开启。请先把本页“添加到主屏幕”，再点主屏幕图标打开，然后点“开启通知”';
+    } else {
+      el.textContent = '未开启：点“开启通知”并允许通知权限';
+    }
+  } catch (e) {
+    el.textContent = '检查推送状态失败：' + (e && e.message || e);
+  }
+}
+
+async function enablePush() {
+  if (!pushSupported()) { toast('当前环境不支持 Web Push（需要 HTTPS）', 3500); return; }
+  if (!pushStandalone()) { toast('请先把本页添加到主屏幕，从主屏图标打开再开启', 3500); return; }
+  if (!('Notification' in window)) { toast('此环境没有通知权限接口', 3500); return; }
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { toast('通知权限未允许', 3000); return; }
+    const reg = await navigator.serviceWorker.register('sw.js');
+    await navigator.serviceWorker.ready;
+    const keyInfo = await api('api/v1/push/key');
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToU8(keyInfo.key) });
+    }
+    await api('api/v1/push/subscribe', { method: 'POST', body: JSON.stringify(sub.toJSON()) });
+    PUSH.reg = reg; PUSH.sub = sub;
+    toast('已开启来电推送');
+    refreshPushState();
+  } catch (e) {
+    toast('开启推送失败：' + (e && e.message || e), 4500);
+  }
+}
+
+async function disablePush() {
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    const sub = reg ? await reg.pushManager.getSubscription() : null;
+    if (sub) {
+      try { await api('api/v1/push/unsubscribe', { method: 'POST', body: JSON.stringify({ endpoint: sub.endpoint }) }); } catch (_) {}
+      await sub.unsubscribe();
+    }
+    PUSH.sub = null;
+    toast('已关闭来电推送');
+    refreshPushState();
+  } catch (e) {
+    toast('关闭推送失败：' + (e && e.message || e), 3500);
+  }
+}
+
+async function testPush() {
+  try {
+    const r = await api('api/v1/push/test', { method: 'POST' });
+    const errs = (r && r.errors) || [];
+    toast(errs.length ? ('已发送 ' + r.sent + ' 条，失败：' + errs[0]) : ('已发送测试通知（' + ((r && r.sent) || 0) + ' 个订阅）'), 3500);
+  } catch (e) {
+    toast('发送测试失败：' + (e && e.message || e), 4000);
+  }
+}
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    if (e.data && e.data.type === 'push-click') {
+      if (S.token) switchTab('call');
+    }
+  });
+}
+
 function bindUI() {
   loadSeen();
+  $('push-enable').onclick = enablePush;
+  $('push-disable').onclick = disablePush;
+  $('push-test').onclick = testPush;
   $('pair-btn').onclick = doPair;
   $('pair-code').addEventListener('input', () => {
     const el = $('pair-code');

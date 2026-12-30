@@ -100,6 +100,10 @@ type Server struct {
 	// (SMS send, dial), persisted to <StateDir>/ops.json.
 	ops *opStore
 
+	// push delivers Web Push notifications (incoming calls) to subscribed
+	// browser / home-screen web app clients. State in <StateDir>/webpush/.
+	push *pushStore
+
 	audioStatMu sync.Mutex
 	audioStats  map[string]*AudioStat
 
@@ -146,6 +150,7 @@ func New(cfg Config, m modem.Modem) (*Server, error) {
 		return nil, err
 	}
 	s.ops = newOpStore(filepath.Join(cfg.StateDir, "ops.json"))
+	s.push = newPushStore(filepath.Join(cfg.StateDir, "webpush"))
 	s.routes()
 	s.httpSv = &http.Server{Addr: cfg.Listen, Handler: s.mux}
 	if cfg.TLSAddr != "" {
@@ -309,6 +314,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/clients", s.auth(s.handleClients))
 	s.mux.HandleFunc("DELETE /api/v1/clients/{id}", s.auth(s.handleClientDelete))
 	s.mux.HandleFunc("GET /api/v1/diag", s.auth(s.handleDiag))
+	s.mux.HandleFunc("GET /api/v1/push/key", s.auth(s.handlePushKey))
+	s.mux.HandleFunc("POST /api/v1/push/subscribe", s.auth(s.handlePushSubscribe))
+	s.mux.HandleFunc("POST /api/v1/push/unsubscribe", s.auth(s.handlePushUnsubscribe))
+	s.mux.HandleFunc("POST /api/v1/push/test", s.auth(s.handlePushTest))
 }
 
 // diagf appends one timestamped line to the in-memory diagnostic ring.
@@ -467,6 +476,9 @@ func (s *Server) fanout() {
 		}
 		if ev.Type == "call.update" && ev.Call != nil && ev.Call.State == "ended" {
 			s.closeAudio(ev.Call.ID)
+		}
+		if ev.Type == "call.update" && ev.Call != nil && ev.Call.State == "ringing" && ev.Call.Dir == "in" {
+			s.pushIncomingCall(ev.Call)
 		}
 		s.subMu.Lock()
 		for _, ch := range s.subs {

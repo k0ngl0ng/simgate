@@ -189,3 +189,28 @@
   - 提交 `028dccf`，Actions run 51 成功；产物 `SIMGate-unsigned-ipa/SIMGate-0.9.9-build51.ipa`（1,467,595 B，md5 `3f24c487d82ec7839125dbb9888d4a15`，`DTSDKName=iphoneos27.1`、`0.9.9/51`）。
 - 说明：免提的最大响度仍受 iOS「通话音量」上限约束（通话中按音量键调的是通话音量，不是媒体音量）；数字增益抬约 6 dB 后应明显比听筒大。若仍不够，下一步可试免提时切 `.default` mode 走媒体音量通道（需实机验证 AEC 回声）。
 - 待验证：iPhone 装 build 51 外呼/接听，对比听筒↔免提响度、确认无回声/破音；日志 `dl` 行在 `spk=1` 时 `gain` 应明显抬高（可达 6–14）。
+
+## 19. 设备端 v0.9.4（仅设备端，版本独立于 iOS）：来电 Web Push（PWA 主屏通知）
+
+- 背景：没有付费 Apple Developer 账号（免费签名 profile 无 `aps-environment`，原生 APNs 不可用），也没有公网服务器；改用 iOS 16.4+ 主屏 Web App 的 Web Push（VAPID），设备直连浏览器推送服务，零账号、零服务器。
+- 设备端（`internal/webpush/`、`internal/server/push.go`、`server.go`、`cmd/simgated/main.go` 版本 `0.9.4`）：
+  - 新增 `internal/webpush`：纯标准库实现 RFC 8030 发送、RFC 8292 VAPID（ES256 P-256 JWT + `Authorization: vapid t=…, k=…`）、RFC 8291 aes128gcm 负载加密（ECDH P-256 临时密钥、HKDF-SHA256、AES-128-GCM、`0x02` 末记录分隔符、4096 记录大小）；`LoadOrCreateKey` 生成/读取 PKCS#8 VAPID 密钥（0600）。`internal/webpush/webpush_test.go` 覆盖加密往返（按 UA 方式解密校验）与 VAPID 头。
+  - `Server` 新增 `push *pushStore`（`<StateDir>/webpush/vapid.key`、`subscriptions.json`）；路由 `GET /api/v1/push/key`（返回 applicationServerKey 与订阅数）、`POST /api/v1/push/subscribe`、`POST /api/v1/push/unsubscribe`、`POST /api/v1/push/test`（同步发测试通知并回报错误）。
+  - `fanout()` 钩子：`call.update` 且 `state=ringing && dir=in` → `pushIncomingCall`：按 call id 60 s 去重、异步 20 s 超时发送，payload `{type:"call",title:"来电 · <号码>",body:"<设备名> · 点开接听",tag:"call-<id>",url:"./?call=<id>",call:"<id>"}`；发送结果写 diag（`push call … sent=…`）；HTTP 404/410 自动删除失效订阅。
+  - 设备实测：`/api/v1/push/key` 返回 65 字节 P-256 公钥（base64url），`/etc/simgate/webpush/vapid.key` 已生成；`POST /api/v1/push/test` 无订阅时 `{ok:true,sent:0}`；`go vet ./...`、`go test ./...` 通过；产物 `bin/simgated-linux-arm64`（9,765,024 B，md5 `3f5d81ef4bfe1d5b7dc6739df4fc2379`），已安装到设备（`/api/v1/info` version 0.9.4）。
+- WebUI（`internal/webui/static/sw.js` 新增，`index.html`、`app.js`）：
+  - `sw.js`：`push` → `showNotification(title,{body,tag,renotify,data:{url,call},requireInteraction:type==="call"})`；`notificationclick` → 聚焦已有窗口并 `postMessage({type:"push-click"})`，否则 `openWindow(target)`。
+  - 「设备」页新增「来电推送（Web Push）」卡片：状态行 + 「开启通知 / 发送测试 / 关闭通知」；`enablePush` 校验 HTTPS/standalone → 申请通知权限 → 注册 `sw.js` → 取 `GET /api/v1/push/key` → `pushManager.subscribe({userVisibleOnly:true, applicationServerKey})` → 上报 `POST /api/v1/push/subscribe`；`refreshPushState` 提示「先添加到主屏幕」；页面带 `?call=<id>` 打开或收到 `push-click` 消息时自动 `switchTab('call')`。
+- 待用户验证：iPhone 用 Safari 打开 `https://192.168.9.1:8443`（已信任 SIMGate Local CA）→ 添加到主屏幕 → 从主屏图标打开 → 「设备」页「开启通知」→「发送测试」应弹通知；再用另一手机拨打畅行60 的号码，页面未打开时应弹「来电 · 号码」，点开进电话页接听。
+
+## 20. v0.9.10（build 53，仅 iOS）：挂断/按键响应修复
+
+- 现象（2026-12-30，用户反馈）：按键反应不灵敏、有迟滞感；典型是点「挂断」后以为没挂上，再按一下结果又拨出去一个号码。
+- 根因：设备 `POST /api/v1/call/hangup` 实测耗时约 2.3 s（内部 `mmcli --out … --hangup`），旧版 `AppModel.hangup` 要等请求成功才 `clearLocalCall`，期间通话页没有任何状态变化、按钮也不禁用；用户第二次按下时 fullScreenCover 已关闭，露出的拨号键盘绿色呼叫键正好在同一位置（底部居中），于是重拨。另外 `.buttonStyle(.plain)` 按下时没有任何视觉反馈，所有按键都显得“迟滞”。
+- 修复（`ios/SIMGate/AppModel.swift`、`Views/CallScreen.swift`、`Views/KeypadView.swift`，`MARKETING_VERSION=0.9.10`）：
+  - `hangingUpIDs` 改为 `@Published private(set) var`；`hangup(_:linger:)` 入口先插入（同一通话重复点击直接忽略），挂断按钮在请求在途时变为「正在挂断…」+ 转圈并 `.disabled`；按下时 `UIImpactFeedbackGenerator(style: .medium)`。
+  - 新增 `endingCall`（`@Published`）+ `scheduleEndingDismiss`：设备确认后不清屏，先在通话页显示「通话已结束」约 0.8 s 再关闭（`applyCalls` 中 `newFocus == nil && endingCall != nil` 时保持 `callScreenPresented`；新通话到来自动取消过渡）；`decline` 路径 `linger: false`，不出过渡。
+  - `lastCallScreenClosedAt`（`callScreenPresented` didSet 记录）：通话页关闭后 1 s 内拨号键盘 `call()` 忽略且呼叫键禁用（`coolingDown`），作为同位置误触重触的二道保险。
+  - 新增 `PressableButtonStyle`（按下缩小到 0.92 + 0.72 透明度），替换 CallScreen / KeypadView 全部 `.buttonStyle(.plain)`。
+  - `go vet`/`go test` 不受影响；提交 `bee44f9`；Actions run 53 第一次因 xcode-27 runner 排队 15 分钟被取消，重跑成功；产物 `SIMGate-unsigned-ipa/SIMGate-0.9.10-build53.ipa`（1,485,374 B，md5 `9275bb85bd64cf70ec7a4c264a6ac81a`，SDK iphoneos27.1，`0.9.10/53`）；Release `v0.9.10` 已上传 IPA。
+- 待用户验证：装 build 53；拨一通电话后点挂断应立即看到「正在挂断…」→「通话已结束」→ 回到拨号页；连点挂断/挂断后立刻点底部同一位置不应再拨出新号码；数字键/功能键按下有即时缩放反馈。
