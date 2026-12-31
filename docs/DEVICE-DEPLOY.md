@@ -2,6 +2,7 @@
 
 > 本文只管**设备端**：装什么、怎么编译上传、怎么在设备上安装/升级/回滚、换一台畅行60 从零怎么部署、固件大版本升级后怎么恢复。
 > 手机 App 侧见 [`../ios/README.md`](../ios/README.md) 与 [`DEPLOY.md`](DEPLOY.md)；畅行60 刷机/OpenClash/DNS 等系统级事项见 [`CHANGXING60-RUNBOOK.md`](CHANGXING60-RUNBOOK.md)。
+> 设备上**全部自装服务**（simgated + UFI-TOOLS 插件 2333）的清单、固件更新/整机重刷的影响与备份恢复、另一台手机从零部署的顺序，见 [`DEVICE-FLASH-RESTORE.md`](DEVICE-FLASH-RESTORE.md)。
 
 ## 0. 设备上到底有哪些 SIMGate 的东西
 
@@ -164,7 +165,7 @@ sh /tmp/install-e5.sh --rollback
 
 背景（详见 runbook §2）：畅行60 的安装器 `--update` **只保留写死在安装器里的目录**（`etc/config`、`etc/e5`、`etc/dropbear` 等），**不读 `/etc/sysupgrade.conf`**。所以升级后必然丢：`/usr/bin/simgated`、`/etc/init.d/simgated`、`/etc/simgate`（状态与 CA）、`/etc/sysupgrade.conf`；保留：`/etc/config/*`（含 `e5-audio`）、`/etc/e5/*.tar.gz`。
 
-升级完成后按下面顺序恢复：
+升级完成后按下面顺序恢复（UFI-TOOLS 插件 2333 的恢复见 [`DEVICE-FLASH-RESTORE.md`](DEVICE-FLASH-RESTORE.md) §3.2，同样会被 `--update` 清掉，备份在 `/etc/e5/ufi-backup.tar.gz` 与 `/etc/e5/ufi-tools-1.3.3-r15.apk`）：
 
 ```sh
 # 1) 先看 /etc/e5 里的备份还在不在（应保留）

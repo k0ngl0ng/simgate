@@ -83,7 +83,7 @@ ls /dev/tty* | grep -iE 'usb|modem|sprd|ccci'
 simgated -listen :8080 -modem at -at /dev/ttyUSB2 -audio-in hw:0,0 -audio-out hw:0,0
 ```
 
-长期运行用 procd 服务，见 [`deploy/simgated.init`](deploy/simgated.init) 与 [`docs/DEPLOY.md`](docs/DEPLOY.md)；e5 固件（畅行60）设备端怎么装、升级、回滚、换新机，见 [`docs/DEVICE-DEPLOY.md`](docs/DEVICE-DEPLOY.md) 与 `deploy/install-e5.sh`。
+长期运行用 procd 服务，见 [`deploy/simgated.init`](deploy/simgated.init) 与 [`docs/DEPLOY.md`](docs/DEPLOY.md)；e5 固件（畅行60）设备端怎么装、升级、回滚、换新机，见 [`docs/DEVICE-DEPLOY.md`](docs/DEVICE-DEPLOY.md) 与 `deploy/install-e5.sh`。设备上装过的所有服务（simgated + UFI-TOOLS 插件）的清单、固件更新/整机重刷会覆盖什么、怎么备份与恢复，见 [`docs/DEVICE-FLASH-RESTORE.md`](docs/DEVICE-FLASH-RESTORE.md)。
 
 ### 原生 iOS App（SwiftUI，仿系统电话/信息）
 
@@ -200,7 +200,7 @@ internal/server      设备 HTTP API、配对/令牌、SSE、音频流
 internal/relay       Yamux 隧道 + 反向代理
 internal/webui       内嵌 PWA（static/）
 deploy/              OpenWrt procd 脚本、systemd unit、示例配置
-docs/                ARCHITECTURE.md / PROTOCOL.md / DEPLOY.md / DEVICE-DEPLOY.md / CHANGXING60-RUNBOOK.md
+docs/                ARCHITECTURE.md / PROTOCOL.md / DEPLOY.md / DEVICE-DEPLOY.md / DEVICE-FLASH-RESTORE.md / CHANGXING60-RUNBOOK.md
 ```
 
 ## 状态与路线图

@@ -32,6 +32,8 @@
 |---|---|---|
 | `/etc/e5/simgate-backup.tar.gz` | 约 4.4 MB（2026-12-31 升级 --backup 刷新；含 0.9.6 二进制；`/etc/simgate` 已清理掉早期手工部署的 `simgated.bak.old` / `simgated.bak.prev`） | `etc/config/` 全部、`etc/simgate/`（`state.json` + `tls/` CA 与证书）、`etc/sysupgrade.conf`、`etc/init.d/simgated`、`etc/rc.d/S95simgated`、`etc/rc.d/K10simgated`、`usr/bin/simgated` |
 | `/etc/e5/openclash-backup.tar.gz` | 22.7 MB | `etc/openclash/`（内核 `core/clash_meta`、`config/kitty.yaml`、自定义规则等）、`etc/config/openclash`、`etc/init.d/openclash` |
+| `/etc/e5/ufi-backup.tar.gz` | 124.5 KB | UFI-TOOLS 插件的 `etc/config/ufi_tools`、`etc/ufi-tools/`、`etc/init.d/ufi-tools`、rc.d 链接、**补丁版** `main.js`/`index.html`、`socket.so`（详见 [`DEVICE-FLASH-RESTORE.md`](DEVICE-FLASH-RESTORE.md)） |
+| `/etc/e5/ufi-tools-1.3.3-r15.apk` / `ufi-patch-1.3.3.py` | 3.2 MB / — | UFI-TOOLS 1.3.3-r15 离线安装包（同 Release `vendor-ufi-tools-1.3.3-r15`）与其前端 QCI 补丁脚本（幂等） |
 
 > 注意：OpenClash 的 `/etc/openclash/clash` 软链是备份之后才补的，**不在 tar 里**；rootfs 侧的
 > `/usr/share/openclash`、`/usr/lib/lua/luci/controller/openclash.lua`、`/www/luci-static/resources/openclash`
@@ -111,7 +113,7 @@ tar -czf /etc/e5/openclash-backup.tar.gz \
 - 安装器 `--update` 的保留清单是**写死在 `files/device-stage-part-update.sh` / `device-install-image.sh` 里的**：
   `etc/config etc/shadow etc/passwd etc/group etc/dropbear etc/e5 etc/e5linux etc/uhttpd.crt/key etc/vnstat etc/e5-infoscreen etc/e5-sms etc/unisoc-modem etc/e5-sounds etc/e5-cpu-voltage.json etc/bluetooth`
   —— **不读 `/etc/sysupgrade.conf`**。
-- 因此升级必然丢失：`/etc/simgate`、`/usr/bin/simgated`、`/etc/init.d/simgated`、`/etc/rc.d/S95simgated`、`/etc/sysupgrade.conf`，以及 OpenClash 的 rootfs 文件与 `/etc/init.d/openclash`；`/etc/config/*` 和 `/etc/e5/*.tar.gz` 保留。
+- 因此升级必然丢失：`/etc/simgate`、`/usr/bin/simgated`、`/etc/init.d/simgated`、`/etc/rc.d/S95simgated`、`/etc/sysupgrade.conf`，以及 OpenClash 的 rootfs 文件与 `/etc/init.d/openclash`；`/etc/config/*` 和 `/etc/e5/*.tar.gz` 保留。UFI-TOOLS 同理：`/usr/bin/ufi-vroot`、`/usr/libexec/ufi-tools/`、`/usr/share/ufi_tools`、`/usr/share/ufi-tools/`、`/etc/ufi-tools/`、`/etc/init.d/ufi-tools`、`/opt/ufi-tools/`、`ucode-mod-socket` 都会丢（`/etc/config/ufi_tools` 保留）。恢复见 [`DEVICE-FLASH-RESTORE.md`](DEVICE-FLASH-RESTORE.md) §3。
 
 ---
 
