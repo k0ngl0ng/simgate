@@ -740,7 +740,7 @@ final class AppModel: ObservableObject {
 
     func sendSMS(to peer: String, text: String, card: Int? = nil) async throws {
         guard let api else { throw APIError(message: "尚未配对", status: 0) }
-        let key = peer + "\n" + text + "\n" + (card.map(String.init) ?? "-")
+        let key = peer + "\n" + text + "\n" + (card.map { String($0) } ?? "-")
         let now = Date()
         let reqID: String
         if let prev = smsIntentIDs[key], now.timeIntervalSince(prev.at) < intentTTL {

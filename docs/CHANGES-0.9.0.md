@@ -258,3 +258,26 @@
 - 产物：Actions run 57 success；`SIMGate-unsigned-ipa/SIMGate-0.9.12-build57.ipa`（1,505,887 B，md5 `2ddbbbe63cabe06bf89ebbd571d786dc`，Info.plist `0.9.12` / `CFBundleVersion` 57，SDK iphoneos27.1，二进制含 `simgate.adminPage` / `kano_sms_token` / 「设备后台」）；Release `v0.9.12` 已发布并上传资产。
 - 待用户验证：安装 build 57 → 设置 → 连接 → 设备后台 → ① SIMGate 设备页应直接进（不要求配对码）；② UFI 工具台应自动登录（或输 `admin`），首页显示 QCI 9 500/100 Mbps。
 - 已知边界：UFI-TOOLS 2333 为明文 HTTP（仅局域网）；relay/非局域网 base host 时 2333 不可达；UFI 是高权限工具台（重启/锁频/升级等），App 内与原网页权限一致。
+
+---
+
+## 25. 设备端 v0.9.7 + iOS v0.9.13：设备电量显示 / 短信双卡选择
+
+- 需求（2026-12-31 晚）：① 拨号页「信号-运营商」旁显示畅行60 电量；② 拨号/短信支持卡一/卡二选择（拨号做不了可缓）；③ 到家/公司 WiFi 中继省流量（优先度低）。
+- 设备端 0.9.7（提交 `f0907db` + 电量识别健壮性后续提交）：
+  - `internal/modem/battery.go`（新增）：扫描 `/sys/class/power_supply`，识别 `battery`/`sc27xx-fgu`（`type=Battery` 或名字兜底，`capacity` 0–100），读 `status` 判充电（`Charging`/`Full`），`usb`/`ac` 的 `online=1` 判外接电源（`plugged`，兼容 80% 停充策略）；无电池返回 `present:false`。
+  - `internal/server/server.go`：`GET /api/v1/status` 新增 `battery`；新增 `GET /api/v1/battery`；`GET /api/v1/info` 的 `features` 增 `battery`、`sms_card`（按后端是否实现 `CardSMSSender`）。
+  - `internal/modem/modem.go`：`SMS` 增可选 `card`/`sim`；新增 `SIMSlot`/`SIMInfo`/`SIMInfoProvider`/`CardSMSSender`。
+  - `internal/modem/e5.go`：`SIMInfo()` 跑 `e5-sms list` 取 `sim`/`dual_sim`/`slots`（解析抽成 `parseE5SIMInfo` 单测；无 `slots` 的旧固件回退为单卡）；`SendSMSOnCard()` 调 `e5-sms send <号码> <文件> <card>`（只指定该条发送卡，不切数据卡）；`e5ToSMS` 透传 `card`/`sim`。
+  - `internal/modem/mock.go`：实现 `SIMInfo`（单槽）与 `SendSMSOnCard`，便于测试。
+  - `internal/server/server.go`：新增 `GET /api/v1/sim`；`POST /api/v1/sms` 增可选 `card`（`0|1`；非法 400；后端不支持 400；幂等哈希含 `card`，同 `request_id` 换卡 409）；diag 带 `card=`。
+  - 测试：`battery_test.go`（放电/充电/满电/停充/无电池/无 type 文件/非法容量）、`sim_test.go`（双卡/空槽/旧固件回退/`e5ToSMS` 带卡）、`sim_card_test.go`（`/sim`、`/battery`、`/status.battery`、`features`、带卡发送、非法卡、幂等换卡冲突）；`go vet ./...`、`go test ./...` 通过。
+  - 二进制：`bin/simgated-linux-arm64`（9,765,024 B，md5 `e8f6088baa548509f04f08cc5cab2240`，`simgated version` 0.9.7）。**尚未安装到设备**：当时 PC 不在设备局域网（`192.168.9.1` ping/SSH 超时，PC 接的是 ImmortalWrt-5G `192.168.30.x`）。
+- iOS 0.9.13（`MARKETING_VERSION` 0.9.12 → **0.9.13**）：
+  - `Models.swift`：`BatteryStatus`、`SIMSlot`/`SIMInfo`/`SIMInfoResponse`；`StatusResponse.battery`；`SMS.card/sim`；`DeviceFeatures.battery/sms_card`。
+  - `APIClient.swift`：`simInfo()`（GET `api/v1/sim`）；`sendSMS(..., card:)`（body 可选 `card`）。
+  - `AppModel.swift`：`simInfo` 在 `refreshAll` 与每 12 s 轮询刷新；`smsCardChoiceAvailable`（`dual_sim && 可用槽 ≥2`）；`sendSMS(card:)` 幂等 key 含卡。
+  - `CallScreen.swift` `ServiceBadge`：在信号条+运营商右侧加电池图标与百分比（`battery.100.bolt` 充电；按电量选 `battery.100/75/50/25/0`；≤20% 红色；无电池不显示）；拨号键盘（`KeypadView`）与通话页共用。
+  - `MessagesView.swift`：双卡时 `ConversationView.inputBar` 顶部显示「发送卡」分段 `Picker`（卡1/卡2 + 激活卡运营商，`@AppStorage("simgate.smsSendCard")` 记住选择，默认激活卡），发送带 `card`；已发气泡上方小字标「卡1/卡2」。
+- 双卡范围：**短信**可按条选卡（`e5-sms send ... CARD` 不切数据卡）；**拨号**暂不支持按次选卡——ModemManager 语音通道绑定当前激活卡（`sipc_wwan card=`），换卡需 `e5-sim 0|1` 重启 ModemManager 并切换数据连接，不适合每次拨号前做。
+- WiFi 中继（未做，方案）：设备 `wireless` 已有 `sta`（radio0 AP+STA，预置 `ImmortalWrt-5G`，`disabled=1`，`network=wan_wifi`），`network` 已有 `wan_wifi`（dhcp，metric 20）。需设备端加 `/api/v1/wifi`（扫描/连接/断开，`iw`/`iwinfo`+`uci`），把 `wan_wifi` metric 调到 5（WiFi 在线优先、断开回落蜂窝），App 设置页加入口；`wifi reload` 对热点/并发的影响需设备在线验证。

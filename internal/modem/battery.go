@@ -66,8 +66,8 @@ func readBatteryFrom(root string) Battery {
 		seen[n] = true
 		dir := filepath.Join(root, n)
 		kind := readTrim(filepath.Join(dir, "type"))
-		switch kind {
-		case "Battery":
+		isBattery := kind == "Battery" || (kind == "" && (n == "battery" || n == "sc27xx-fgu"))
+		if isBattery {
 			if batteryDir == "" && readTrim(filepath.Join(dir, "present")) != "0" {
 				if cap, err := strconv.Atoi(readTrim(filepath.Join(dir, "capacity"))); err == nil && cap >= 0 && cap <= 100 {
 					batteryDir = dir
@@ -75,10 +75,12 @@ func readBatteryFrom(root string) Battery {
 					out.Status = readTrim(filepath.Join(dir, "status"))
 				}
 			}
-		case "USB", "Mains", "Wireless":
-			if readTrim(filepath.Join(dir, "online")) == "1" {
-				out.Plugged = true
-			}
+			continue
+		}
+		isCharger := kind == "USB" || kind == "Mains" || kind == "Wireless" ||
+			(kind == "" && (n == "usb" || n == "ac"))
+		if isCharger && readTrim(filepath.Join(dir, "online")) == "1" {
+			out.Plugged = true
 		}
 	}
 	if batteryDir == "" {

@@ -74,6 +74,16 @@ func TestReadBattery(t *testing.T) {
 			t.Fatalf("got %+v", got)
 		}
 	})
+	t.Run("missing type file still detected by name", func(t *testing.T) {
+		root := t.TempDir()
+		writeSys(t, root, "battery", "capacity", "55")
+		writeSys(t, root, "battery", "status", "Discharging")
+		writeSys(t, root, "usb", "online", "1")
+		got := readBatteryFrom(root)
+		if !got.Present || got.Percent != 55 || got.Charging || !got.Plugged {
+			t.Fatalf("got %+v", got)
+		}
+	})
 	t.Run("missing root", func(t *testing.T) {
 		if got := readBatteryFrom(filepath.Join(t.TempDir(), "nope")); got.Present {
 			t.Fatalf("got %+v", got)
