@@ -54,6 +54,11 @@ struct SettingsView: View {
                     } label: {
                         Text("通话音频")
                     }
+                    NavigationLink {
+                        DeviceAdminView()
+                    } label: {
+                        Text("设备后台")
+                    }
                 } header: {
                     Text("连接")
                 } footer: {

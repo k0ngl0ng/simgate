@@ -28,6 +28,7 @@
 		C0A7AC7000000000000000B2 /* ContactsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A7AC7000000000000000A2 /* ContactsView.swift */; };
 		C0A7AC7000000000000000B3 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A7AC7000000000000000A3 /* ShareViewController.swift */; };
 		C0A7AC7000000000000000B4 /* SIMGateShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C0A7AC7000000000000000D1 /* SIMGateShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		C0A7AC7000000000000000B5 /* DeviceAdminView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A7AC7000000000000000A5 /* DeviceAdminView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -71,6 +72,7 @@
 		E3E0B700D6C92FF44D2FF11E /* PairView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairView.swift; sourceTree = "<group>"; };
 		4141B098E165C1EF059F2222 /* RecentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentsView.swift; sourceTree = "<group>"; };
 		D8A190201E6D76FCFD340ACF /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		C0A7AC7000000000000000A5 /* DeviceAdminView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceAdminView.swift; sourceTree = "<group>"; };
 		2F301B82F7840B0ACF30666A /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B4CAC437E7E2104857297443 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		C0A7AC7000000000000000A1 /* ContactsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContactsStore.swift; sourceTree = "<group>"; };
@@ -157,6 +159,7 @@
 				E3E0B700D6C92FF44D2FF11E /* PairView.swift */,
 				4141B098E165C1EF059F2222 /* RecentsView.swift */,
 				D8A190201E6D76FCFD340ACF /* SettingsView.swift */,
+				C0A7AC7000000000000000A5 /* DeviceAdminView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -279,6 +282,7 @@
 				0366047E1EAD5CC5EA2D8838 /* SettingsView.swift in Sources */,
 				C0A7AC7000000000000000B1 /* ContactsStore.swift in Sources */,
 				C0A7AC7000000000000000B2 /* ContactsView.swift in Sources */,
+				C0A7AC7000000000000000B5 /* DeviceAdminView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -373,7 +377,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.9.11;
+				MARKETING_VERSION = 0.9.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.simgate.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -401,7 +405,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.9.11;
+				MARKETING_VERSION = 0.9.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.simgate.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -427,7 +431,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.11;
+				MARKETING_VERSION = 0.9.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.simgate.app.share;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -454,7 +458,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.11;
+				MARKETING_VERSION = 0.9.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.simgate.app.share;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
