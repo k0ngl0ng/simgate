@@ -249,9 +249,25 @@ type e5SMSRecord struct {
 	Unread    bool        `json:"unread"`
 }
 
+type e5SIMNow struct {
+	Card     *int   `json:"card"`
+	Name     string `json:"name"`
+	Operator string `json:"operator"`
+	State    string `json:"state"`
+}
+
+type e5SlotState struct {
+	OK      bool   `json:"ok"`
+	Present bool   `json:"present"`
+	Error   string `json:"error"`
+}
+
 type e5SMSList struct {
-	Messages []e5SMSRecord `json:"messages"`
-	Error    string        `json:"error"`
+	Messages []e5SMSRecord          `json:"messages"`
+	Error    string                 `json:"error"`
+	SIM      *e5SIMNow              `json:"sim"`
+	DualSIM  bool                   `json:"dual_sim"`
+	Slots    map[string]e5SlotState `json:"slots"`
 }
 
 func e5ToSMS(r e5SMSRecord) SMS {
@@ -260,6 +276,11 @@ func e5ToSMS(r e5SMSRecord) SMS {
 		dir = "in"
 	}
 	s := SMS{ID: r.ID.String(), Dir: dir, Peer: r.Number, Text: r.Text}
+	if r.Sim != "" {
+		card := r.Card
+		s.Card = &card
+		s.Sim = r.Sim
+	}
 	if t, err := time.Parse(time.RFC3339, r.Time); err == nil {
 		s.TS = t
 	} else {
@@ -320,9 +341,22 @@ func normalizeDialNumber(number string) string {
 	return replacer.Replace(number)
 }
 
-// SendSMS submits text through e5-sms (Unisoc per-SIM PDU command E5SMS). The
-// body goes through a temporary file so it is never quoted on a command line.
+// SendSMS submits text through e5-sms (Unisoc per-SIM PDU command E5SMS) on
+// the active SIM card. The body goes through a temporary file so it is never
+// quoted on a command line.
 func (e *E5) SendSMS(ctx context.Context, to, text string) (SMS, error) {
+	return e.sendSMS(ctx, to, text, nil)
+}
+
+// SendSMSOnCard submits through card (0|1) without switching the data card.
+func (e *E5) SendSMSOnCard(ctx context.Context, to, text string, card int) (SMS, error) {
+	if card != 0 && card != 1 {
+		return SMS{}, errors.New("invalid SIM card (must be 0 or 1)")
+	}
+	return e.sendSMS(ctx, to, text, &card)
+}
+
+func (e *E5) sendSMS(ctx context.Context, to, text string, card *int) (SMS, error) {
 	to = strings.TrimSpace(to)
 	if to == "" || text == "" {
 		return SMS{}, errors.New("recipient and text are required")
@@ -347,11 +381,17 @@ func (e *E5) SendSMS(ctx context.Context, to, text string) (SMS, error) {
 
 	sendCtx, cancel := detach(ctx, 5*time.Minute)
 	defer cancel()
-	out, cerr := runCmd(sendCtx, e5SMSBin, "send", to, name)
+	args := []string{"send", to, name}
+	if card != nil {
+		args = append(args, strconv.Itoa(*card))
+	}
+	out, cerr := runCmd(sendCtx, e5SMSBin, args...)
 	var r struct {
 		OK    bool        `json:"ok"`
 		ID    json.Number `json:"id"`
 		Error string      `json:"error"`
+		Sim   string      `json:"sim"`
+		Card  *int        `json:"card"`
 	}
 	if jerr := json.Unmarshal([]byte(out), &r); jerr != nil {
 		if cerr != nil {
@@ -370,7 +410,71 @@ func (e *E5) SendSMS(ctx context.Context, to, text string) (SMS, error) {
 		}
 		return SMS{}, errors.New(msg)
 	}
-	return SMS{ID: r.ID.String(), Dir: "out", Peer: to, Text: text, TS: time.Now(), Read: true, Status: "sent"}, nil
+	sms := SMS{ID: r.ID.String(), Dir: "out", Peer: to, Text: text, TS: time.Now(), Read: true, Status: "sent"}
+	if r.Sim != "" || r.Card != nil {
+		c := 0
+		if r.Card != nil {
+			c = *r.Card
+		} else if card != nil {
+			c = *card
+		}
+		sms.Card = &c
+		sms.Sim = r.Sim
+		if sms.Sim == "" {
+			sms.Sim = "SIM" + strconv.Itoa(c+1)
+		}
+	}
+	return sms, nil
+}
+
+// SIMInfo reports the active data card and both slots' presence from e5-sms.
+func (e *E5) SIMInfo(ctx context.Context) (SIMInfo, error) {
+	ctx, cancel := detach(ctx, 10*time.Second)
+	defer cancel()
+	out, err := runCmd(ctx, e5SMSBin, "list")
+	var j e5SMSList
+	if jerr := json.Unmarshal([]byte(out), &j); jerr != nil {
+		if err != nil {
+			return SIMInfo{}, fmt.Errorf("e5-sms list: %w", err)
+		}
+		return SIMInfo{}, fmt.Errorf("e5-sms list: %w", jerr)
+	}
+	if err != nil && j.Error == "" {
+		return SIMInfo{}, fmt.Errorf("e5-sms list: %w", err)
+	}
+	if j.Error != "" {
+		return SIMInfo{}, errors.New(j.Error)
+	}
+	return parseE5SIMInfo(&j), nil
+}
+
+func parseE5SIMInfo(j *e5SMSList) SIMInfo {
+	info := SIMInfo{DualSIM: j.DualSIM}
+	if j.SIM != nil {
+		if j.SIM.Card != nil && (*j.SIM.Card == 0 || *j.SIM.Card == 1) {
+			info.Active = *j.SIM.Card
+		}
+		info.Operator = j.SIM.Operator
+	}
+	active := info.Active
+	seen := map[int]bool{}
+	for _, card := range []int{0, 1} {
+		slot := SIMSlot{Card: card, Name: "SIM" + strconv.Itoa(card+1), Active: card == active}
+		if card == active {
+			slot.Operator = info.Operator
+		}
+		if st, ok := j.Slots[strconv.Itoa(card)]; ok {
+			slot.Present = st.OK && st.Present
+			seen[card] = true
+		}
+		info.Slots = append(info.Slots, slot)
+	}
+	if !seen[active] {
+		// Older e5-sms without a slots map: only the active card is known.
+		info.Slots[active].Present = true
+		info.DualSIM = false
+	}
+	return info
 }
 
 // DeleteSMS asks the vendor SMS service to remove a stored record. The E5

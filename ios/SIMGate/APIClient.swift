@@ -183,12 +183,19 @@ final class APIClient: @unchecked Sendable {
         return r.sms
     }
 
+    func simInfo() async throws -> SIMInfo? {
+        let req = try makeRequest("api/v1/sim")
+        let r = try await send(req, SIMInfoResponse.self)
+        return r.sim
+    }
+
     /// `requestID` (idempotency key, 8–128 chars) makes retries safe: the
     /// device replays the original result for the same ID instead of sending
     /// a second SMS. Devices without the idempotency feature ignore the field.
-    func sendSMS(to: String, text: String, requestID: String? = nil) async throws -> SMS? {
-        struct Body: Encodable { let to: String; let text: String; let request_id: String? }
-        let body = try JSONEncoder().encode(Body(to: to, text: text, request_id: requestID))
+    /// `card` (0|1) picks the SIM for this message on dual-SIM devices.
+    func sendSMS(to: String, text: String, requestID: String? = nil, card: Int? = nil) async throws -> SMS? {
+        struct Body: Encodable { let to: String; let text: String; let request_id: String?; let card: Int? }
+        let body = try JSONEncoder().encode(Body(to: to, text: text, request_id: requestID, card: card))
         let req = try makeRequest("api/v1/sms", method: "POST", body: body)
         let r = try await send(req, SMSSendResponse.self)
         if r.sms == nil, r.status == "pending" {

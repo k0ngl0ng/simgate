@@ -90,6 +90,30 @@ func (m *Mock) SendSMS(ctx context.Context, to, text string) (SMS, error) {
 	return s, nil
 }
 
+// SendSMSOnCard mirrors the real device's per-card submission in demo mode.
+func (m *Mock) SendSMSOnCard(ctx context.Context, to, text string, card int) (SMS, error) {
+	if card != 0 && card != 1 {
+		return SMS{}, errors.New("invalid SIM card (must be 0 or 1)")
+	}
+	s, err := m.SendSMS(ctx, to, text)
+	if err != nil {
+		return s, err
+	}
+	s.Card = &card
+	s.Sim = fmt.Sprintf("SIM%d", card+1)
+	return s, nil
+}
+
+// SIMInfo reports a single populated slot in demo mode.
+func (m *Mock) SIMInfo(ctx context.Context) (SIMInfo, error) {
+	return SIMInfo{
+		Active:   0,
+		DualSIM:  false,
+		Operator: "SIMGate Demo",
+		Slots:    []SIMSlot{{Card: 0, Name: "SIM1", Present: true, Active: true, Operator: "SIMGate Demo"}},
+	}, nil
+}
+
 // DeleteSMS removes a message from the in-memory store.
 func (m *Mock) DeleteSMS(ctx context.Context, id string) error {
 	m.mu.Lock()

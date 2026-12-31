@@ -166,9 +166,35 @@ struct ConversationView: View {
     @State private var visible = false
     @State private var pendingDelete: SMS?
     @FocusState private var inputFocused: Bool
+    @AppStorage("simgate.smsSendCard") private var preferredCard = -1
 
     private var messages: [SMS] {
         model.sms.filter { $0.peer == peer }.sorted { $0.date < $1.date }
+    }
+
+    /// Populated SIM slots when the device is dual-SIM (otherwise empty).
+    private var cardSlots: [SIMSlot] {
+        guard model.smsCardChoiceAvailable else { return [] }
+        return model.simInfo?.presentSlots ?? []
+    }
+
+    /// Card used for the next message: the remembered choice if still
+    /// present, else the device's active data card.
+    private var chosenCard: Int {
+        let slots = cardSlots
+        if slots.contains(where: { $0.card == preferredCard }) { return preferredCard }
+        if let active = model.simInfo?.active, slots.contains(where: { $0.card == active }) { return active }
+        return slots.first?.card ?? 0
+    }
+
+    private var chosenCardBinding: Binding<Int> {
+        Binding(get: { chosenCard }, set: { preferredCard = $0 })
+    }
+
+    private func cardLabel(_ slot: SIMSlot) -> String {
+        let base = "卡\(slot.card + 1)"
+        if let op = slot.op, !op.isEmpty { return base + " " + op }
+        return base
     }
 
     private var rows: [MessageRowItem] {
@@ -328,6 +354,17 @@ struct ConversationView: View {
 
     private var inputBar: some View {
         VStack(spacing: 0) {
+            if cardSlots.count >= 2 {
+                Picker("发送卡", selection: chosenCardBinding) {
+                    ForEach(cardSlots) { slot in
+                        Text(cardLabel(slot)).tag(slot.card)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+                .padding(.bottom, 6)
+            }
             Divider()
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("短信", text: $draft, axis: .vertical)
@@ -375,7 +412,7 @@ struct ConversationView: View {
         sending = true
         Task {
             do {
-                try await model.sendSMS(to: peer, text: text)
+                try await model.sendSMS(to: peer, text: text, card: cardSlots.count >= 2 ? chosenCard : nil)
                 sending = false
             } catch {
                 sending = false
@@ -400,29 +437,37 @@ struct BubbleRow: View {
     var body: some View {
         HStack(alignment: .bottom, spacing: 4) {
             if sms.dir == "out" { Spacer(minLength: 44) }
-            Text(sms.text)
-                .font(.system(size: 17))
-                .foregroundColor(sms.dir == "out" ? Color.white : Color.primary)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(sms.dir == "out" ? Color.blue : Color(uiColor: .secondarySystemFill))
-                )
-                .contextMenu {
-                    Button {
-                        UIPasteboard.general.string = sms.text
-                    } label: {
-                        Label("拷贝", systemImage: "doc.on.doc")
-                    }
-                    if let onDelete {
-                        Button(role: .destructive) {
-                            onDelete()
+            VStack(alignment: sms.dir == "out" ? .trailing : .leading, spacing: 2) {
+                if sms.dir == "out", let card = sms.card {
+                    Text("卡\(card + 1)")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .padding(.trailing, 4)
+                }
+                Text(sms.text)
+                    .font(.system(size: 17))
+                    .foregroundColor(sms.dir == "out" ? Color.white : Color.primary)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .fill(sms.dir == "out" ? Color.blue : Color(uiColor: .secondarySystemFill))
+                    )
+                    .contextMenu {
+                        Button {
+                            UIPasteboard.general.string = sms.text
                         } label: {
-                            Label("删除短信", systemImage: "trash")
+                            Label("拷贝", systemImage: "doc.on.doc")
+                        }
+                        if let onDelete {
+                            Button(role: .destructive) {
+                                onDelete()
+                            } label: {
+                                Label("删除短信", systemImage: "trash")
+                            }
                         }
                     }
-                }
+            }
             if sms.dir != "out" { Spacer(minLength: 44) }
         }
         .frame(maxWidth: .infinity, alignment: sms.dir == "out" ? .trailing : .leading)

@@ -304,6 +304,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/sms", s.auth(s.handleSMSList))
 	s.mux.HandleFunc("POST /api/v1/sms", s.auth(s.handleSMSSend))
 	s.mux.HandleFunc("DELETE /api/v1/sms/{id}", s.auth(s.handleSMSDelete))
+	s.mux.HandleFunc("GET /api/v1/sim", s.auth(s.handleSIMInfo))
+	s.mux.HandleFunc("GET /api/v1/battery", s.auth(s.handleBattery))
 	s.mux.HandleFunc("GET /api/v1/region", s.auth(s.handleRegion))
 	s.mux.HandleFunc("GET /api/v1/calls", s.auth(s.handleCalls))
 	s.mux.HandleFunc("POST /api/v1/call/dial", s.auth(s.handleDial))
@@ -635,6 +637,8 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 			"region":      true,
 			"audio_enc":   true,
 			"idempotency": true,
+			"battery":     true,
+			"sms_card":    s.smsCardSupported(),
 		},
 	})
 }
@@ -753,10 +757,43 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, c *Client)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"modem":     st,
 		"calls":     calls,
+		"battery":   modem.ReadBattery(),
 		"device":    map[string]any{"id": s.cfg.DeviceID, "name": s.cfg.DeviceName, "version": s.cfg.Version, "backend": s.modem.Name(), "uptime": int(time.Since(s.startedAt).Seconds())},
 		"relay":     s.relayState(),
 		"pair_open": pairOpen,
 	})
+}
+
+// smsCardSupported reports whether the backend can submit an SMS through a
+// chosen SIM card (dual-SIM devices).
+func (s *Server) smsCardSupported() bool {
+	_, ok := s.modem.(modem.CardSMSSender)
+	return ok
+}
+
+// handleBattery returns the battery snapshot (also embedded in /status).
+func (s *Server) handleBattery(w http.ResponseWriter, r *http.Request, c *Client) {
+	writeJSON(w, http.StatusOK, map[string]any{"battery": modem.ReadBattery()})
+}
+
+// handleSIMInfo lists the SIM slots and the active card.
+func (s *Server) handleSIMInfo(w http.ResponseWriter, r *http.Request, c *Client) {
+	p, ok := s.modem.(modem.SIMInfoProvider)
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"sim": modem.SIMInfo{
+				Active: 0,
+				Slots:  []modem.SIMSlot{{Card: 0, Name: "SIM1", Present: true, Active: true}},
+			},
+		})
+		return
+	}
+	info, err := p.SIMInfo(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sim": info})
 }
 
 func (s *Server) handleSMSList(w http.ResponseWriter, r *http.Request, c *Client) {
@@ -776,6 +813,7 @@ func (s *Server) handleSMSSend(w http.ResponseWriter, r *http.Request, c *Client
 		To        string `json:"to"`
 		Text      string `json:"text"`
 		RequestID string `json:"request_id"`
+		Card      *int   `json:"card"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -785,13 +823,30 @@ func (s *Server) handleSMSSend(w http.ResponseWriter, r *http.Request, c *Client
 		writeErr(w, http.StatusBadRequest, "收件人和内容不能为空")
 		return
 	}
+	if req.Card != nil && *req.Card != 0 && *req.Card != 1 {
+		writeErr(w, http.StatusBadRequest, "card 只能是 0（卡一）或 1（卡二）")
+		return
+	}
+	var cardSender modem.CardSMSSender
+	if req.Card != nil {
+		var ok bool
+		cardSender, ok = s.modem.(modem.CardSMSSender)
+		if !ok {
+			writeErr(w, http.StatusBadRequest, "此设备不支持指定 SIM 卡发送短信")
+			return
+		}
+	}
 	reqID := strings.TrimSpace(req.RequestID)
 	if reqID != "" && !validRequestID(reqID) {
 		writeErr(w, http.StatusBadRequest, "request_id 格式无效（8–128 位字母、数字、_.:-）")
 		return
 	}
 	if reqID != "" {
-		hash := opPayloadHash(opKindSMS, req.To, req.Text)
+		hashParts := []string{opKindSMS, req.To, req.Text}
+		if req.Card != nil {
+			hashParts = append(hashParts, "card="+strconv.Itoa(*req.Card))
+		}
+		hash := opPayloadHash(hashParts...)
 		if s.replayOp(w, c, opKindSMS, reqID, hash) {
 			return
 		}
@@ -805,9 +860,19 @@ func (s *Server) handleSMSSend(w http.ResponseWriter, r *http.Request, c *Client
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(r.Context()), 45*time.Second)
 		defer cancel()
 	}
-	sms, err := s.modem.SendSMS(ctx, req.To, req.Text)
+	var sms modem.SMS
+	var err error
+	if req.Card != nil {
+		sms, err = cardSender.SendSMSOnCard(ctx, req.To, req.Text, *req.Card)
+	} else {
+		sms, err = s.modem.SendSMS(ctx, req.To, req.Text)
+	}
 	if err != nil {
-		s.diagf("sms to %s by %s FAILED: %v", req.To, c.Name, err)
+		cardTag := ""
+		if req.Card != nil {
+			cardTag = fmt.Sprintf(" card=%d", *req.Card)
+		}
+		s.diagf("sms to %s%s by %s FAILED: %v", req.To, cardTag, c.Name, err)
 		if isUnconfirmed(err) || (reqID != "" && errors.Is(err, context.Canceled)) {
 			if reqID != "" {
 				s.ops.finish(c.ID, reqID, opUncertain, nil)
@@ -821,7 +886,11 @@ func (s *Server) handleSMSSend(w http.ResponseWriter, r *http.Request, c *Client
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	s.diagf("sms to %s by %s -> %s", req.To, c.Name, sms.ID)
+	if req.Card != nil {
+		s.diagf("sms to %s by %s (card %d) -> %s", req.To, c.Name, *req.Card, sms.ID)
+	} else {
+		s.diagf("sms to %s by %s -> %s", req.To, c.Name, sms.ID)
+	}
 	if reqID != "" {
 		body, _ := json.Marshal(map[string]any{"sms": sms})
 		s.ops.finish(c.ID, reqID, opDone, body)

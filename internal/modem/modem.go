@@ -30,6 +30,36 @@ type SMS struct {
 	TS     time.Time `json:"ts"`
 	Read   bool      `json:"read"`
 	Status string    `json:"status,omitempty"` // out only: pending | sent | failed
+	Card   *int      `json:"card,omitempty"`   // origin / send card 0|1 when known
+	Sim    string    `json:"sim,omitempty"`    // "SIM1" | "SIM2"
+}
+
+// SIMSlot is one physical SIM slot as reported by the backend.
+type SIMSlot struct {
+	Card     int    `json:"card"`
+	Name     string `json:"name"`
+	Present  bool   `json:"present"`
+	Active   bool   `json:"active"` // the card the modem/data connection is on
+	Operator string `json:"operator,omitempty"`
+}
+
+// SIMInfo is the dual-SIM snapshot (which card is active, which slots are populated).
+type SIMInfo struct {
+	Active   int       `json:"active"`
+	DualSIM  bool      `json:"dual_sim"`
+	Operator string    `json:"operator,omitempty"`
+	Slots    []SIMSlot `json:"slots"`
+}
+
+// SIMInfoProvider is implemented by backends that can report SIM slots.
+type SIMInfoProvider interface {
+	SIMInfo(ctx context.Context) (SIMInfo, error)
+}
+
+// CardSMSSender is implemented by backends that can submit a message through a
+// chosen SIM card without switching the active data card.
+type CardSMSSender interface {
+	SendSMSOnCard(ctx context.Context, to, text string, card int) (SMS, error)
 }
 
 // Call states: dialing, alerting, ringing, active, held, ended.

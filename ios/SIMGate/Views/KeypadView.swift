@@ -91,7 +91,9 @@ struct KeypadView: View {
     @ViewBuilder
     private var badge: some View {
         if let modem = model.status?.modem {
-            ServiceBadge(modem: modem, color: Color(uiColor: .secondaryLabel))
+            ServiceBadge(modem: modem,
+                         battery: model.status?.battery,
+                         color: Color(uiColor: .secondaryLabel))
                 .frame(height: 20)
                 .padding(.top, 2)
         }

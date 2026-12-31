@@ -59,10 +59,10 @@ Authorization: Bearer <token>
 ```json
 {"product":"SIMGate","version":"0.9.1","device_id":"bd17e4b9","name":"F50","backend":"at","paired":true,
  "audio":true,"https":"8443",
- "features":{"hold":true,"sms_delete":true,"region":true,"audio_enc":true,"idempotency":true}}
+ "features":{"hold":true,"sms_delete":true,"region":true,"audio_enc":true,"idempotency":true,"battery":true,"sms_card":true}}
 ```
 
-`features` 告知客户端可选能力：`hold`（通话保持/恢复）、`sms_delete`（删除模块侧短信）、`region`（离线归属地查询）、`audio_enc`（语音音频 v2 端到端加密帧，见 §4）、`idempotency`（`POST /sms` 与 `POST /call/dial` 支持 `request_id` 幂等，见下）。
+`features` 告知客户端可选能力：`hold`（通话保持/恢复）、`sms_delete`（删除模块侧短信）、`region`（离线归属地查询）、`audio_enc`（语音音频 v2 端到端加密帧，见 §4）、`idempotency`（`POST /sms` 与 `POST /call/dial` 支持 `request_id` 幂等，见下）、`battery`（`/status` 带 `battery`，并有 `/api/v1/battery`）、`sms_card`（`POST /api/v1/sms` 支持 `card` 指定卡一/卡二，v0.9.7+，E5 后端）。
 
 ### GET /api/v1/status
 
@@ -73,6 +73,7 @@ Authorization: Bearer <token>
     "signal":4,"number":"+86138...","model":"...","imei":"..."
   },
   "calls":[{"id":"at-1","number":"+8613800138000","dir":"in","state":"ringing","started_at":"..."}],
+  "battery":{"present":true,"percent":82,"charging":false,"plugged":false,"status":"Discharging"},
   "device":{"id":"bd17e4b9","name":"F50","version":"0.1.0","backend":"at","uptime":141685},
   "relay":"connected",
   "pair_open":false
@@ -81,6 +82,23 @@ Authorization: Bearer <token>
 
 `signal` 为 0–5。`call.state` ∈ `dialing|alerting|ringing|active|held|ended`。
 `relay` ∈ `disabled|connecting|connected|disconnected`。
+`battery`（v0.9.7）读取 `/sys/class/power_supply`：`present=false` 表示无电池（插电设备）；
+`percent` 0–100；`charging` 为 Charging/Full；`plugged` 表示 USB/AC 在线（即使因充电保护暂停充电）；`status` 为内核状态原文。
+
+### GET /api/v1/battery → `{"battery":{...}}`
+
+单独读取电量（字段同 `/status` 的 `battery`），用于只关心电量的轮询。
+
+### GET /api/v1/sim（v0.9.7）→ `{"sim":{...}}`
+
+```json
+{"sim":{"active":0,"dual_sim":true,"operator":"中国移动",
+  "slots":[{"card":0,"name":"SIM1","present":true,"active":true,"operator":"中国移动"},
+           {"card":1,"name":"SIM2","present":true,"active":false}]}}
+```
+
+`active` 是当前数据/ModemManager 所在的卡（0=卡一，1=卡二）；`slots` 固定两张槽位，
+`present` 表示插卡可用（E5 从 `e5-sms list` 的 `slots` 读取）。设备不支持时返回单槽默认值（`dual_sim:false`）。
 
 ### GET /api/v1/sms → `{"sms":[...]}`
 
@@ -90,14 +108,18 @@ Authorization: Bearer <token>
 ```
 
 `dir` ∈ `in|out`；`out` 的 `status` ∈ `pending|sent|failed`。新到在前。
+多卡设备（E5）每条记录带 `card`（0|1）与 `sim`（`SIM1`|`SIM2`），表示收发该条的卡，供界面标注。
 
 ### POST /api/v1/sms
 
 ```json
-{"to":"10086","text":"余额","request_id":"5f0c2a1e-…"}
+{"to":"10086","text":"余额","request_id":"5f0c2a1e-…","card":1}
 ```
 
 返回 `{"sms": {...}}`。文本经 UCS2 编码（中文可用）；单条 ≤ 70 字符（AT 文本模式限制）。`request_id` 可选（见「幂等请求」）。
+`card` 可选（v0.9.7，`features.sms_card=true`）：`0` 卡一 / `1` 卡二，仅指定这一条短信的发送卡，
+**不切换数据卡**（E5 调用 `e5-sms send <号码> <文件> <card>`）；缺省用当前激活卡。无此能力的设备返回 `400`。
+`request_id` 幂等哈希包含 `card`：同一 `request_id` 换卡发送会按载荷冲突返回 `409`。
 
 ### DELETE /api/v1/sms/{id} → `{"ok":true}`
 

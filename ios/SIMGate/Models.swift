@@ -8,11 +8,14 @@ struct DeviceFeatures: Codable, Equatable {
     var region: Bool?
     var audioEnc: Bool?
     var idempotency: Bool?
+    var battery: Bool?
+    var smsCard: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case hold, region, idempotency
+        case hold, region, idempotency, battery
         case smsDelete = "sms_delete"
         case audioEnc = "audio_enc"
+        case smsCard = "sms_card"
     }
 }
 
@@ -73,9 +76,51 @@ struct SMS: Codable, Identifiable, Equatable {
     var ts: String
     var read: Bool?
     var status: String?
+    var card: Int?           // 0 | 1 when the device reports the SIM used
+    var sim: String?         // "SIM1" | "SIM2"
 
     var date: Date { DateFmt.parse(ts) ?? Date.distantPast }
 }
+
+struct BatteryStatus: Codable, Equatable {
+    var present: Bool?
+    var percent: Int?
+    var charging: Bool?
+    var plugged: Bool?
+    var status: String?
+}
+
+struct SIMSlot: Codable, Equatable, Identifiable {
+    var card: Int
+    var name: String?
+    var present: Bool?
+    var active: Bool?
+    var op: String?
+    var id: Int { card }
+
+    enum CodingKeys: String, CodingKey {
+        case card, name, present, active
+        case op = "operator"
+    }
+}
+
+struct SIMInfo: Codable, Equatable {
+    var active: Int?
+    var dualSim: Bool?
+    var op: String?
+    var slots: [SIMSlot]?
+
+    enum CodingKeys: String, CodingKey {
+        case active, slots
+        case dualSim = "dual_sim"
+        case op = "operator"
+    }
+
+    /// Slots with a card inserted (selectable for sending).
+    var presentSlots: [SIMSlot] { (slots ?? []).filter { $0.present == true } }
+}
+
+struct SIMInfoResponse: Codable { var sim: SIMInfo? }
 
 struct DeviceSummary: Codable, Equatable {
     var id: String?
@@ -88,12 +133,13 @@ struct DeviceSummary: Codable, Equatable {
 struct StatusResponse: Codable {
     var modem: ModemStatus?
     var calls: [Call]
+    var battery: BatteryStatus?
     var device: DeviceSummary?
     var relay: String?
     var pairOpen: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case modem, calls, device, relay
+        case modem, calls, battery, device, relay
         case pairOpen = "pair_open"
     }
 }

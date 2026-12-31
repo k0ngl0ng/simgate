@@ -38,9 +38,10 @@ struct SignalBars: View {
     }
 }
 
-/// Carrier name + signal bars, e.g. "▂▄▆ 中国联通".
+/// Carrier name + signal bars + device battery, e.g. "▂▄▆ 中国联通 82%".
 struct ServiceBadge: View {
     var modem: ModemStatus?
+    var battery: BatteryStatus? = nil
     var color: Color = .primary
 
     var body: some View {
@@ -52,6 +53,33 @@ struct ServiceBadge: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundColor(color.opacity(0.85))
                 .lineLimit(1)
+            if let pct = batteryPercent {
+                HStack(spacing: 2) {
+                    Image(systemName: batterySymbol(pct: pct))
+                        .font(.system(size: 12, weight: .medium))
+                    Text("\(pct)%")
+                        .font(.system(size: 13, weight: .medium))
+                        .monospacedDigit()
+                }
+                .foregroundColor(pct <= 20 ? Color.red : color.opacity(0.85))
+                .accessibilityLabel("设备电量 \(pct)%\(battery?.charging == true ? "，充电中" : "")")
+            }
+        }
+    }
+
+    private var batteryPercent: Int? {
+        guard let b = battery, b.present == true, let pct = b.percent else { return nil }
+        return min(100, max(0, pct))
+    }
+
+    private func batterySymbol(pct: Int) -> String {
+        if battery?.charging == true { return "battery.100.bolt" }
+        switch pct {
+        case 88...: return "battery.100"
+        case 63...: return "battery.75"
+        case 38...: return "battery.50"
+        case 13...: return "battery.25"
+        default: return "battery.0"
         }
     }
 
@@ -134,7 +162,7 @@ struct CallScreen: View {
     }
 
     private var serviceBadge: some View {
-        ServiceBadge(modem: model.status?.modem, color: .white)
+        ServiceBadge(modem: model.status?.modem, battery: model.status?.battery, color: .white)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(Capsule().fill(Color.white.opacity(0.10)))

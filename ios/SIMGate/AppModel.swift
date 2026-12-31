@@ -36,6 +36,7 @@ final class AppModel: ObservableObject {
     @Published var paired = false
     @Published var info: DeviceInfo?
     @Published var status: StatusResponse?
+    @Published var simInfo: SIMInfo?
     @Published var connection: ConnectionState = .connecting
     @Published var sms: [SMS] = []
     @Published var calls: [Call] = []
@@ -491,7 +492,10 @@ final class AppModel: ObservableObject {
             if paired {
                 await refreshStatus()
                 if tick % 3 == 0 { await refreshSMS() }
-                if tick % 6 == 0 { await refreshInfo() }
+                if tick % 6 == 0 {
+                    await refreshInfo()
+                    await refreshSIMInfo()
+                }
             }
             tick += 1
             await waitBeforeNextPoll()
@@ -527,6 +531,7 @@ final class AppModel: ObservableObject {
 
     func refreshAll() async {
         await refreshInfo()
+        await refreshSIMInfo()
         await refreshStatus()
         await refreshSMS()
     }
@@ -566,6 +571,26 @@ final class AppModel: ObservableObject {
         } catch {
             // Ignore transient failures; next poll retries.
         }
+    }
+
+    /// SIM slot snapshot (dual-SIM picker for outgoing SMS). Failures keep the
+    /// last known value; old devices without /api/v1/sim simply stay nil.
+    func refreshSIMInfo() async {
+        guard let api else { return }
+        do {
+            if let info = try await api.simInfo() { simInfo = info }
+        } catch let e as APIError where e.status == 401 {
+            handleUnauthorized()
+        } catch {
+            // Ignore transient failures.
+        }
+    }
+
+    /// True when the device has two populated SIM slots and can send an SMS
+    /// through a chosen card.
+    var smsCardChoiceAvailable: Bool {
+        guard let info = simInfo, info.dualSim == true else { return false }
+        return info.presentSlots.count >= 2
     }
 
     // MARK: - SMS
@@ -713,9 +738,9 @@ final class AppModel: ObservableObject {
         return out
     }
 
-    func sendSMS(to peer: String, text: String) async throws {
+    func sendSMS(to peer: String, text: String, card: Int? = nil) async throws {
         guard let api else { throw APIError(message: "尚未配对", status: 0) }
-        let key = peer + "\n" + text
+        let key = peer + "\n" + text + "\n" + (card.map(String.init) ?? "-")
         let now = Date()
         let reqID: String
         if let prev = smsIntentIDs[key], now.timeIntervalSince(prev.at) < intentTTL {
@@ -724,7 +749,7 @@ final class AppModel: ObservableObject {
             reqID = UUID().uuidString
         }
         smsIntentIDs[key] = (reqID, now)
-        let m = try await api.sendSMS(to: peer, text: text, requestID: reqID)
+        let m = try await api.sendSMS(to: peer, text: text, requestID: reqID, card: card)
         smsIntentIDs.removeValue(forKey: key)
         if let m { mergeSingleSMS(m) }
     }
@@ -1534,6 +1559,7 @@ final class AppModel: ObservableObject {
             connection = .connecting
             info = nil
             status = nil
+            simInfo = nil
             sms = []
             calls = []
             focusCall = nil
@@ -1586,6 +1612,7 @@ final class AppModel: ObservableObject {
         booted = false
         info = nil
         status = nil
+        simInfo = nil
         sms = []
         calls = []
         liveCallIDs = []
