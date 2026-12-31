@@ -201,6 +201,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 # 设备（upstream 192.168.9.1，热点 Changxing60-OpenWrt；host PC 经 USB NCM 为 192.168.9.2）
 /usr/bin/simgated -modem e5 -listen 0.0.0.0:8080 -state /etc/simgate -name "Changxing-60" -mdns=false
 # 默认同时监听 HTTPS :8443（本地 CA 在 /etc/simgate/tls/，可用 -tls-addr "" 关闭）
+# 8443 收到明文 HTTP（漏写 https://）会 302 到同一路径的 https://…:8443/…（0.9.5+）
 
 # 手机 / PC 浏览器：先打开引导页装并信任证书，再用 HTTPS 配对
 http://192.168.9.1:8080/setup      # 下载 /ca.crt → 安装描述文件 → 证书信任设置 → 打开 https://192.168.9.1:8443/

@@ -137,7 +137,7 @@ simgated -modem e5 -listen 0.0.0.0:8080 -state /etc/simgate -name "Changxing-60"
 5. 配对通过后把页面「添加到主屏幕」，之后直接打开即可。
 
 为什么必须 HTTPS：iOS Safari 只在安全上下文（HTTPS）给 `getUserMedia` 麦克风权限，纯 HTTP 下只能看状态/短信/控制拨号-接听-挂断。
-设备端自签本地 CA（ECDSA P-256）和服务器证书（SAN 含 `127.0.0.1`、`::1`、`192.168.9.1`、本机非环回 IPv4、`localhost`、`simgate.local`），存于 `/etc/simgate/tls/`；IP 变化或证书 30 天内过期时自动重签服务器证书，**CA 不变，手机无需重新信任**。`GET /ca.crt` 可直接下载 CA，`GET /setup` 是中文引导页；`-tls-addr ""` 可关闭 HTTPS。
+设备端自签本地 CA（ECDSA P-256）和服务器证书（SAN 含 `127.0.0.1`、`::1`、`192.168.9.1`、本机非环回 IPv4、`localhost`、`simgate.local`），存于 `/etc/simgate/tls/`；IP 变化或证书 30 天内过期时自动重签服务器证书，**CA 不变，手机无需重新信任**。`GET /ca.crt` 可直接下载 CA，`GET /setup` 是中文引导页；`-tls-addr ""` 可关闭 HTTPS。直接访问 `http://192.168.9.1:8443/…`（漏了 `https://`）会自动 **302 跳转**到同一路径的 `https://192.168.9.1:8443/…`，不再返回 400（设备端 0.9.5）。
 
 使用方式（默认局域网、无中继，`relay=disabled`）：
 - **来电**：设备收到来电后，已打开页面的手机会响铃（WebAudio 蜂鸣 + 振动，页面自动切到通话页，SSE 断线时 5s 轮询兜底），点「接听」即可；挂断/结束后铃声停止。

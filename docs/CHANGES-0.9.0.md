@@ -214,3 +214,14 @@
   - 新增 `PressableButtonStyle`（按下缩小到 0.92 + 0.72 透明度），替换 CallScreen / KeypadView 全部 `.buttonStyle(.plain)`。
   - `go vet`/`go test` 不受影响；提交 `bee44f9`；Actions run 53 第一次因 xcode-27 runner 排队 15 分钟被取消，重跑成功；产物 `SIMGate-unsigned-ipa/SIMGate-0.9.10-build53.ipa`（1,485,374 B，md5 `9275bb85bd64cf70ec7a4c264a6ac81a`，SDK iphoneos27.1，`0.9.10/53`）；Release `v0.9.10` 已上传 IPA。
 - 待用户验证：装 build 53；拨一通电话后点挂断应立即看到「正在挂断…」→「通话已结束」→ 回到拨号页；连点挂断/挂断后立刻点底部同一位置不应再拨出新号码；数字键/功能键按下有即时缩放反馈。
+
+## 21. 设备端 v0.9.5（仅设备端）：8443 收到明文 HTTP 自动 302 到 HTTPS
+
+- 现象（2026-12-31，用户 iPhone 打开页面时）：Safari 地址栏只输入 `192.168.9.1:8443`（或旧书签是 http）时请求按明文发到 8443，Go 的 HTTPS 服务回 `400 Client sent an HTTP request to an HTTPS server.`，看起来像服务坏了；而设备 `https://192.168.9.1:8443/` 本身 200 正常。
+- 修复（`internal/server/plainredirect.go` 新增、`server.go` Start 改用 `net.Listen` + `ServeTLS`）：
+  - `plainRedirectListener` 包在 HTTPS 监听器外层：`Accept` 先 `Peek(1)`（读超时 2 s，慢/死连接直接丢弃继续 Accept），首字节 `0x16`（TLS handshake record）则用 `peekedConn` 原样透传缓冲字节给 TLS server；否则起 goroutine 用 `http.ReadRequest` 读明文请求，回 `302 Found`，`Location: https://<host>[:port]<path>[?query]`。
+  - Host 带端口时不再重复拼端口；Host 缺失/含非法字符时回退到本地监听地址；IPv6 加方括号；端口取实际绑定端口（避免 `:0` 等场景写错）。
+  - 每次重定向写 diag：`https: plain HTTP on <local> → 302 <target>`。
+- 测试（`internal/server/tls_redirect_test.go`）：明文 `GET /setup?from=safari`（Host 无端口）→ 302 + Location 正确；Host 已带端口不重复；TLS 请求仍 200。`go vet ./...`、`go test ./...` 通过。
+- 产物：`bin/simgated-linux-arm64`（9,765,024 B，md5 `52f87aa322ee05927da0b5a643eaa079`），已装到设备（`simgated version` 0.9.5，`/etc/e5/simgate-backup.tar.gz` 已刷新，旧二进制备份 `/root/simgated.prev-3f5d81ef4bfe1d5b7dc6739df4fc2379`）。
+- 实测：`curl http://192.168.9.1:8443/setup?from=safari` → `HTTP/1.1 302 Found`、`Location: https://192.168.9.1:8443/setup?from=safari`；`https://192.168.9.1:8443/` → 200；`http://192.168.9.1:8080/api/v1/info` → 200。Safari 直接输入 `192.168.9.1:8443` 现在会落到 HTTPS 地址。

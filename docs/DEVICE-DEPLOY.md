@@ -47,7 +47,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/simgated.new ./
 ```
 
 - 架构：畅行60 是 `aarch64_generic`（`uname -m` = `aarch64`）。
-- **版本号**：`cmd/simgated/main.go` 的 `const version` 是设备端版本，**独立于** iOS 工程的 `MARKETING_VERSION`（两项各走各的序列：当前设备端 `0.9.4`，iOS `0.9.10`）。升级后别只看文件 md5 判断新旧——md5 会随 Go 工具链/构建环境变化，**以设备上 `simgated version` 与 `/api/v1/info` 的 `"version"` 为准**。
+- **版本号**：`cmd/simgated/main.go` 的 `const version` 是设备端版本，**独立于** iOS 工程的 `MARKETING_VERSION`（两项各走各的序列：当前设备端 `0.9.5`，iOS `0.9.10`）。升级后别只看文件 md5 判断新旧——md5 会随 Go 工具链/构建环境变化，**以设备上 `simgated version` 与 `/api/v1/info` 的 `"version"` 为准**。
 - 不要拿 `make linux-arm64` 的产物直接比对：那条带 `-ldflags="-s -w"`，体积更小、md5 与上面的命令不同，功能一样，混用会让"md5 对不对"失去意义。**统一用上面这条命令**。
 
 ## 2. 上传到设备（PC → 设备）
@@ -193,13 +193,13 @@ sh /tmp/install-e5.sh /tmp/simgated.new --backup
 
 ```sh
 # 版本与进程（应只有一个 simgated）
-/usr/bin/simgated version                 # 期望: simgated 0.9.4
+/usr/bin/simgated version                 # 期望: simgated 0.9.5
 pidof simgated
 md5sum /usr/bin/simgated                   # 与上传时打印的 md5 一致
 
 # API 自检
 wget -qO- "http://127.0.0.1:8080/api/v1/info?nc=$RANDOM"
-# 期望: {"audio":true,"backend":"e5","features":{…,"audio_enc":true,"idempotency":true},"https":"8443","name":"…","paired":…,"version":"0.9.4"}
+# 期望: {"audio":true,"backend":"e5","features":{…,"audio_enc":true,"idempotency":true},"https":"8443","name":"…","paired":…,"version":"0.9.5"}
 
 # 日志无启动错误
 logread -e simgated | tail -20

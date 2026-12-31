@@ -354,12 +354,18 @@ func (s *Server) Start() error {
 	go s.fanout()
 	log.Printf("simgate: device %s (%s) listening on %s", s.cfg.DeviceID, s.cfg.DeviceName, s.cfg.Listen)
 	if s.httpsSv != nil {
-		log.Printf("simgate: HTTPS (voice mic on iPhone) listening on %s", s.httpsSv.Addr)
-		go func() {
-			if err := s.httpsSv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				log.Printf("simgate: HTTPS 退出: %v", err)
-			}
-		}()
+		ln, err := net.Listen("tcp", s.httpsSv.Addr)
+		if err != nil {
+			log.Printf("simgate: HTTPS 监听失败: %v", err)
+		} else {
+			log.Printf("simgate: HTTPS (voice mic on iPhone) listening on %s", ln.Addr())
+			wrapped := newPlainRedirectListener(ln, s.diagf)
+			go func() {
+				if err := s.httpsSv.ServeTLS(wrapped, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					log.Printf("simgate: HTTPS 退出: %v", err)
+				}
+			}()
+		}
 	}
 	err := s.httpSv.ListenAndServe()
 	if errors.Is(err, http.ErrServerClosed) {

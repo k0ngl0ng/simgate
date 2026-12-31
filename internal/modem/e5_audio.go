@@ -442,7 +442,7 @@ type e5Audio struct {
 	// replaced them the request is stale. Without this every waiter queued on
 	// voiceMu during one recycle killed the freshly respawned taps in turn
 	// (recAge=0.00s), looping for the rest of the call.
-	tapGen     uint64
+	tapGen uint64
 	// paArmed becomes true in start(), once the vendor voice scene is ready:
 	// the PA is only taken Off from then on (see activeMutesLocked).
 	paArmed    bool
