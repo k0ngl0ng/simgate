@@ -4,6 +4,20 @@
 const $ = (id) => document.getElementById(id);
 const TOKEN_KEY = 'simgate.token';
 const SEEN_KEY = 'simgate.seen';
+const INSTANCE_KEY = 'simgate.instance';
+// Stable per-install id: a re-pair from this same PWA / browser replaces its
+// previous client entry on the device instead of adding a duplicate.
+function pwaInstance() {
+  let v = '';
+  try { v = localStorage.getItem(INSTANCE_KEY) || ''; } catch (_) {}
+  if (!v) {
+    v = (window.crypto && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : ('inst-' + Date.now().toString(16) + '-' + Math.random().toString(16).slice(2, 12));
+    try { localStorage.setItem(INSTANCE_KEY, v); } catch (_) {}
+  }
+  return v;
+}
 const S = {
   token: localStorage.getItem(TOKEN_KEY) || '',
   info: null, features: {}, status: null, sms: [], calls: [], clients: [],
@@ -434,7 +448,7 @@ async function doPair() {
   try {
     const r = await fetch('api/v1/pair', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code, name }),
+      body: JSON.stringify({ code, name, instance: pwaInstance() }),
     });
     const data = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));

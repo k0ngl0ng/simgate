@@ -32,7 +32,7 @@ SIMGate 是把商用方案（如 AeroSIM 5G 的「服务封包」）用公开协
 - **手机来电铃声**：无 SIM 卡的手机只要开着页面（PWA），来电即振铃 + 振动 + 弹到通话页
 - **来电 Web Push（设备端 0.9.4）**：`simgated` 自生成 VAPID 密钥（`/etc/simgate/webpush/`），用标准库实现 RFC 8030/8291/8292（aes128gcm + ES256 VAPID）直推浏览器推送服务；主屏 PWA（需 HTTPS 信任设备 CA）在页面未打开时也能弹出「来电 · 号码」系统通知，点通知会打开页面并切到电话页。API：`GET /api/v1/push/key`、`POST /api/v1/push/subscribe|unsubscribe|test`；「设备」页有「开启通知 / 发送测试 / 关闭通知」。不需要付费开发者账号，也不需要额外服务器
 - **自带本地 HTTPS**：设备自动生成 ECDSA 本地 CA 与服务器证书，监听 `:8443`，iPhone 安装并信任证书后即可用麦克风，无需外网/VPS
-- **配对与鉴权**：6 位配对码（120 秒有效、一次性）+ 每客户端独立 Bearer Token（只存 SHA-256）
+- **配对与鉴权**：6 位配对码（120 秒有效、一次性）+ 每客户端独立 Bearer Token（只存 SHA-256）；PWA 配对带本地 `instance`（localStorage），同一 PWA 重新配对会顶替自己的旧记录，不再堆重复客户端（设备端 0.9.6）
 - **局域网发现**：mDNS / Bonjour `_simgate._tcp`（可选）
 - **纯局域网即可用**：手机连设备热点 → 打开 `http://<设备IP>:8080/` → 配对码登录；中继完全可选
 - **公网中继**：设备主动外拨到 relay，NAT 后也能用；HTTP 语义完整透传（含 SSE、流式音频）

@@ -52,6 +52,10 @@ type Client struct {
 	Name      string    `json:"name"`
 	TokenHash string    `json:"token_hash"`
 	CreatedAt time.Time `json:"created_at"`
+	// Instance is an optional stable per-install id (PWA localStorage / app
+	// keychain). A re-pair from the same instance replaces its old entry
+	// instead of piling up duplicates; empty for legacy clients.
+	Instance string `json:"instance,omitempty"`
 }
 
 type stateFile struct {
@@ -635,6 +639,22 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// validInstance accepts a client-generated install id: 8–64 chars of
+// [A-Za-z0-9_-] (UUIDs and hex random ids both fit). Empty or junk is dropped.
+func validInstance(s string) bool {
+	if len(s) < 8 || len(s) > 64 {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
 	if ok, retry, why := s.pairLim.allow(ip); !ok {
@@ -649,8 +669,9 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	s.pairLim.recordAttempt(ip)
 	var req struct {
-		Code string `json:"code"`
-		Name string `json:"name"`
+		Code     string `json:"code"`
+		Name     string `json:"name"`
+		Instance string `json:"instance"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误: "+err.Error())
@@ -658,6 +679,9 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Name == "" {
 		req.Name = "device"
+	}
+	if !validInstance(req.Instance) {
+		req.Instance = ""
 	}
 	pc, err := readPairCode(s.cfg.PairFile)
 	if err != nil || pc.CodeHash == "" || time.Now().Unix() > pc.Expires {
@@ -673,8 +697,20 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := randHex(32)
-	c := Client{ID: randHex(4), Name: req.Name, TokenHash: sha256Hex(token), CreatedAt: time.Now()}
+	c := Client{ID: randHex(4), Name: req.Name, TokenHash: sha256Hex(token), CreatedAt: time.Now(), Instance: req.Instance}
 	s.mu.Lock()
+	replaced := 0
+	if req.Instance != "" {
+		kept := s.clients[:0]
+		for _, old := range s.clients {
+			if old.Instance == req.Instance {
+				replaced++
+				continue
+			}
+			kept = append(kept, old)
+		}
+		s.clients = kept
+	}
 	s.clients = append(s.clients, c)
 	s.mu.Unlock()
 	if err := s.saveState(); err != nil {
@@ -682,6 +718,9 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.pairLim.recordResult(ip, true)
+	if replaced > 0 {
+		s.diagf("pair replaced %d stale client(s) for instance %s", replaced, req.Instance)
+	}
 	s.diagf("paired client %s (%s) ip=%s", c.Name, c.ID, ip)
 	_ = os.Remove(s.cfg.PairFile) // one-shot code
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -998,7 +1037,7 @@ func (s *Server) handleClients(w http.ResponseWriter, r *http.Request, c *Client
 	s.mu.Lock()
 	out := make([]map[string]any, 0, len(s.clients))
 	for _, cl := range s.clients {
-		out = append(out, map[string]any{"id": cl.ID, "name": cl.Name, "created_at": cl.CreatedAt})
+		out = append(out, map[string]any{"id": cl.ID, "name": cl.Name, "created_at": cl.CreatedAt, "instance": cl.Instance})
 	}
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{"clients": out})

@@ -225,3 +225,14 @@
 - 测试（`internal/server/tls_redirect_test.go`）：明文 `GET /setup?from=safari`（Host 无端口）→ 302 + Location 正确；Host 已带端口不重复；TLS 请求仍 200。`go vet ./...`、`go test ./...` 通过。
 - 产物：`bin/simgated-linux-arm64`（9,765,024 B，md5 `52f87aa322ee05927da0b5a643eaa079`），已装到设备（`simgated version` 0.9.5，`/etc/e5/simgate-backup.tar.gz` 已刷新，旧二进制备份 `/root/simgated.prev-3f5d81ef4bfe1d5b7dc6739df4fc2379`）。
 - 实测：`curl http://192.168.9.1:8443/setup?from=safari` → `HTTP/1.1 302 Found`、`Location: https://192.168.9.1:8443/setup?from=safari`；`https://192.168.9.1:8443/` → 200；`http://192.168.9.1:8080/api/v1/info` → 200。Safari 直接输入 `192.168.9.1:8443` 现在会落到 HTTPS 地址。
+
+## 22. 设备端 v0.9.6（仅设备端）：同一 PWA 重新配对自动顶替旧客户端
+
+- 背景（2026-12-31）：每次配对成功都会 `append` 一条客户端记录，旧的不会删；今天网页端反复配对留下 4 条同名 `iPhone`（`26c09c7a`/`c7c34242`/`e5013156`/`a6e66253`），后台列表越叠越多。手动清理过一次（删旧 3 条，留当前 `a6e66253`）。
+- 修复：
+  - `Client` 新增 `instance`（`omitempty`，旧 state.json 兼容为空）；`POST /api/v1/pair` 接受可选 `instance`：8–64 位 `[A-Za-z0-9_-]`（`validInstance`，非法/空一律当未提供，按旧行为 append）。
+  - `handlePair`：带 `instance` 时先剔除同 `instance` 的旧客户端再追加新记录，diag 记 `pair replaced N stale client(s) for instance …`（旧 token 立即 401）；`GET /api/v1/clients` 增加 `instance` 字段。
+  - WebUI `app.js`：`pwaInstance()` 用 `crypto.randomUUID()` 生成并存 `localStorage['simgate.instance']`，`doPair` 请求体带 `instance`。Safari 标签页 / 主屏 PWA 各自一份 localStorage，互不干扰。
+- 测试：`internal/server/pair_instance_test.go`（同实例再配旧 token 401 且只剩 1 条、不同实例并存、空实例按旧行为 append、非法 instance 不落库）；`go vet ./...`、`go test ./...` 通过。
+- 产物：`bin/simgated-linux-arm64`（9,765,024 B，md5 `8583751d5188b3905522f3e5220389d3`），已装设备（`simgated version` 0.9.6；`/etc/e5/simgate-backup.tar.gz` 已刷新）；实测带 `instance=verify-inst-0001` 配对返回该字段，测试客户端已删。
+- 说明：iOS 原生 App 尚未传 `instance`（仍按旧行为），如后续要同样去重可在 `APIClient.pair` 加 Keychain 持久 UUID（需随下次 App 构建生效）。
