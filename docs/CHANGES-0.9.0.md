@@ -281,3 +281,4 @@
   - `MessagesView.swift`：双卡时 `ConversationView.inputBar` 顶部显示「发送卡」分段 `Picker`（卡1/卡2 + 激活卡运营商，`@AppStorage("simgate.smsSendCard")` 记住选择，默认激活卡），发送带 `card`；已发气泡上方小字标「卡1/卡2」。
 - 双卡范围：**短信**可按条选卡（`e5-sms send ... CARD` 不切数据卡）；**拨号**暂不支持按次选卡——ModemManager 语音通道绑定当前激活卡（`sipc_wwan card=`），换卡需 `e5-sim 0|1` 重启 ModemManager 并切换数据连接，不适合每次拨号前做。
 - WiFi 中继（未做，方案）：设备 `wireless` 已有 `sta`（radio0 AP+STA，预置 `ImmortalWrt-5G`，`disabled=1`，`network=wan_wifi`），`network` 已有 `wan_wifi`（dhcp，metric 20）。需设备端加 `/api/v1/wifi`（扫描/连接/断开，`iw`/`iwinfo`+`uci`），把 `wan_wifi` metric 调到 5（WiFi 在线优先、断开回落蜂窝），App 设置页加入口；`wifi reload` 对热点/并发的影响需设备在线验证。
+- 产物：Actions run 61 success；`SIMGate-unsigned-ipa/SIMGate-0.9.13-build61.ipa`（1,533,126 B，md5 `3f586f6f3b1e28afd20df7f94830f42b`，Info.plist `0.9.13` / `CFBundleVersion` 61，SDK `iphoneos27.1`）；Release `v0.9.13` 已发布并上传资产；设备端二进制 `bin/simgated-linux-arm64`（md5 `e8f6088baa548509f04f08cc5cab2240`）待装。
