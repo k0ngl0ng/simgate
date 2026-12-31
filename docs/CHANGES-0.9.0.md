@@ -244,3 +244,17 @@
 - 兼容性：旧设备端（<0.9.6）忽略未知字段，行为不变；新设备端同实例再配时旧 token 立即 401，App 已用新 token 覆盖 Keychain，无需额外处理。解除配对（`unpair`）只删 `base`/`token`/`ca`，保留 `instance`。
 - 产物：`SIMGate-unsigned-ipa/SIMGate-0.9.11-build55.ipa`（1,486,006 B，md5 `3f1009d148558b6010e623e13573916e`，Info.plist `0.9.11` / `CFBundleVersion` 55，SDK iphoneos27.1；二进制含 `instance` 字符串）；Release `v0.9.11` 已发布（Actions run 55 success）。
 - 待用户验证：装 build 55 到 iPhone → 解除配对再重新配对一次（或直接重配）→ 手机上「设置 → 关于」应为 `0.9.11 / 55`；设备 `GET /api/v1/clients` 中该 iPhone 记录带 `instance` 且旧记录被顶替。历史无 `instance` 的 `a6e66253` 需手动删除。
+
+## 24. iOS v0.9.12（仅 iOS）：设置 → 「设备后台」内嵌 SIMGate 设备页与 UFI-TOOLS 工具台
+
+- 背景（2026-12-31）：设备上已有两个网页后台——SIMGate 自己的 PWA 设备页（`https://<设备>:8443`）和常驻畅行60 的 UFI-TOOLS 插件（`http://<设备>:2333`，QCI 等级/小区/AT 终端等）；用户在 App 里用手机看这些页面要另开浏览器。决定集成进原生 App。
+- 实现（`ios/SIMGate/Views/DeviceAdminView.swift` 新增；`SettingsView.swift` 连接区新增 NavigationLink「设备后台」；`project.pbxproj` 加文件与版本号）：
+  - 页内分段 `Picker` 在 **SIMGate 设备页** 与 **UFI 工具台** 间切换（`@AppStorage("simgate.adminPage")` 记住上次选择），`.id(page)` 重建 `WKWebView` 各自加载。
+  - `URL`：从 App 当前 `baseURLText`（Keychain `base`）解析 host → `https://<host>:8443/` 与 `http://<host>:2333/`。
+  - **SIMGate 设备页**：`WKNavigationDelegate.didReceive challenge` 用 Keychain `ca`（配对时固定）在 `serverTrust` 上做锚定 CA 校验（同 `PinnedSessionDelegate`），只放行 host 相同且校验通过；`WKUserScript` 在 `documentStart` 注入 `localStorage['simgate.token'] = <App 的 token>`，页面 `app.js` 直接进入主界面，**无需在 WebView 里重新配对**（App token 与 PWA token 同一套 Bearer 鉴权）。
+  - **UFI 工具台**：页面自带移动端 viewport/rem 适配；首次进入且 `localStorage` 无 `kano_sms_token` 时注入初始口令 `admin` 的 SHA-256（`8c6976e5…a918`）；用户改过口令后以页面登录为准并保留。
+  - `WKWebsiteDataStore.default()` 持久化登录态/站点数据；`WKNavigationDelegate` 仅允许设备 host（其他 scheme/host 交 `UIApplication.shared.open`）；`WKUIDelegate.createWebViewWith` 把 `target=_blank` 在当前 WebView 打开；ATS 既有 `NSAllowsArbitraryLoads`/`NSAllowsLocalNetworking` 与 `NSLocalNetworkUsageDescription` 已满足。
+  - `MARKETING_VERSION` 0.9.11 → **0.9.12**。
+- 产物：Actions run 57 success；`SIMGate-unsigned-ipa/SIMGate-0.9.12-build57.ipa`（1,505,887 B，md5 `2ddbbbe63cabe06bf89ebbd571d786dc`，Info.plist `0.9.12` / `CFBundleVersion` 57，SDK iphoneos27.1，二进制含 `simgate.adminPage` / `kano_sms_token` / 「设备后台」）；Release `v0.9.12` 已发布并上传资产。
+- 待用户验证：安装 build 57 → 设置 → 连接 → 设备后台 → ① SIMGate 设备页应直接进（不要求配对码）；② UFI 工具台应自动登录（或输 `admin`），首页显示 QCI 9 500/100 Mbps。
+- 已知边界：UFI-TOOLS 2333 为明文 HTTP（仅局域网）；relay/非局域网 base host 时 2333 不可达；UFI 是高权限工具台（重启/锁频/升级等），App 内与原网页权限一致。
