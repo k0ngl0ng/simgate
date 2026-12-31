@@ -137,9 +137,20 @@ final class APIClient: @unchecked Sendable {
         return info
     }
 
+    /// Stable per-install ID persisted in Keychain. Sent with `pair` so the
+    /// device replaces this install's stale client record instead of appending
+    /// a duplicate on re-pairing (server v0.9.6+ `instance` field).
+    static func instanceID() -> String {
+        let key = "instance"
+        if let existing = Keychain.string(key), !existing.isEmpty { return existing }
+        let fresh = UUID().uuidString.lowercased()
+        Keychain.setString(fresh, key)
+        return fresh
+    }
+
     func pair(code: String, name: String) async throws -> PairResponse {
-        struct Body: Encodable { let code: String; let name: String }
-        let body = try JSONEncoder().encode(Body(code: code, name: name))
+        struct Body: Encodable { let code: String; let name: String; let instance: String }
+        let body = try JSONEncoder().encode(Body(code: code, name: name, instance: Self.instanceID()))
         let req = try makeRequest("api/v1/pair", method: "POST", body: body)
         let resp = try await send(req, PairResponse.self)
         if let id = resp.deviceID, !id.isEmpty { deviceID = id }

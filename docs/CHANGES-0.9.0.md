@@ -236,3 +236,10 @@
 - 测试：`internal/server/pair_instance_test.go`（同实例再配旧 token 401 且只剩 1 条、不同实例并存、空实例按旧行为 append、非法 instance 不落库）；`go vet ./...`、`go test ./...` 通过。
 - 产物：`bin/simgated-linux-arm64`（9,765,024 B，md5 `8583751d5188b3905522f3e5220389d3`），已装设备（`simgated version` 0.9.6；`/etc/e5/simgate-backup.tar.gz` 已刷新）；实测带 `instance=verify-inst-0001` 配对返回该字段，测试客户端已删。
 - 说明：iOS 原生 App 尚未传 `instance`（仍按旧行为），如后续要同样去重可在 `APIClient.pair` 加 Keychain 持久 UUID（需随下次 App 构建生效）。
+
+## 23. iOS v0.9.11（仅 iOS）：原生 App 配对带实例 ID，`instance` 去重覆盖 App 端
+
+- 背景：设备端 0.9.6 已支持 `POST /api/v1/pair` 的可选 `instance` 字段（同实例旧记录顶替），WebUI 已传，但原生 App 仍只传 `code`/`name`，每次重配会在设备上多出一条同名的 `iPhone` 记录。
+- `ios/SIMGate/APIClient.swift`：新增 `static func instanceID()`——首次调用生成小写 UUID 存入 Keychain（`instance`，`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`），之后复用；`pair(code:name:)` 请求体增加 `instance`。`MARKETING_VERSION` 0.9.10 → **0.9.11**。
+- 兼容性：旧设备端（<0.9.6）忽略未知字段，行为不变；新设备端同实例再配时旧 token 立即 401，App 已用新 token 覆盖 Keychain，无需额外处理。解除配对（`unpair`）只删 `base`/`token`/`ca`，保留 `instance`。
+- 待办：新 IPA 构建后（build N）装到 iPhone 验证：重配后 `GET /api/v1/clients` 中 `iPhone` 只剩 1 条且带 `instance`；另需手动删除历史无 `instance` 的 `a6e66253`。

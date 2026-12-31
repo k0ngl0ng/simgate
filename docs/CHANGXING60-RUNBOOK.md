@@ -68,7 +68,7 @@
 ### 1.5 iOS App
 
 - 源码 `ios/`，CI `.github/workflows/ios.yml`（`macos-15-intel`）打未签名 IPA，版本 `MARKETING_VERSION` 在 pbxproj，构建号 = Actions run 序号。
-- 当前发布：**v0.9.10 (build 53，iOS 挂断响应/按键反馈；设备端二进制 0.9.6，已另行安装)** — https://github.com/k0ngl0ng/simgate/releases/tag/v0.9.10
+- 当前发布：**v0.9.11（iOS 配对带实例 ID；此前 v0.9.10 build 53 挂断响应/按键反馈；设备端二进制 0.9.6，已另行安装)** — https://github.com/k0ngl0ng/simgate/releases/tag/v0.9.10
 - 本地 IPA 存档：`SIMGate-unsigned-ipa/SIMGate-0.9.10-build53.ipa`（已被 `.gitignore` 忽略，只通过 Release 分发）
 - Sideloadly 安装时 **Bundle ID 必须保持 `com.simgate.app`**（分享扩展是 `com.simgate.app.share`，改主 ID 扩展装不上）；免费 Apple ID 签名 7 天需重装。
 
