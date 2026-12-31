@@ -242,4 +242,5 @@
 - 背景：设备端 0.9.6 已支持 `POST /api/v1/pair` 的可选 `instance` 字段（同实例旧记录顶替），WebUI 已传，但原生 App 仍只传 `code`/`name`，每次重配会在设备上多出一条同名的 `iPhone` 记录。
 - `ios/SIMGate/APIClient.swift`：新增 `static func instanceID()`——首次调用生成小写 UUID 存入 Keychain（`instance`，`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`），之后复用；`pair(code:name:)` 请求体增加 `instance`。`MARKETING_VERSION` 0.9.10 → **0.9.11**。
 - 兼容性：旧设备端（<0.9.6）忽略未知字段，行为不变；新设备端同实例再配时旧 token 立即 401，App 已用新 token 覆盖 Keychain，无需额外处理。解除配对（`unpair`）只删 `base`/`token`/`ca`，保留 `instance`。
-- 待办：新 IPA 构建后（build N）装到 iPhone 验证：重配后 `GET /api/v1/clients` 中 `iPhone` 只剩 1 条且带 `instance`；另需手动删除历史无 `instance` 的 `a6e66253`。
+- 产物：`SIMGate-unsigned-ipa/SIMGate-0.9.11-build55.ipa`（1,486,006 B，md5 `3f1009d148558b6010e623e13573916e`，Info.plist `0.9.11` / `CFBundleVersion` 55，SDK iphoneos27.1；二进制含 `instance` 字符串）；Release `v0.9.11` 已发布（Actions run 55 success）。
+- 待用户验证：装 build 55 到 iPhone → 解除配对再重新配对一次（或直接重配）→ 手机上「设置 → 关于」应为 `0.9.11 / 55`；设备 `GET /api/v1/clients` 中该 iPhone 记录带 `instance` 且旧记录被顶替。历史无 `instance` 的 `a6e66253` 需手动删除。
