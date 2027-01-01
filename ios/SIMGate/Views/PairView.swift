@@ -2,6 +2,15 @@ import SwiftUI
 
 struct PairView: View {
     @EnvironmentObject var model: AppModel
+    /// When presented modally to add another device while already paired,
+    /// shows a 取消 row and dismisses on a successful pairing. The root
+    /// (unpaired) presentation leaves this nil.
+    var onClose: (() -> Void)?
+
+    init(onClose: (() -> Void)? = nil) {
+        self.onClose = onClose
+    }
+
     @State private var address = ""
     @State private var code = ""
     @State private var name = "iPhone"
@@ -15,6 +24,14 @@ struct PairView: View {
             Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
             ScrollView {
                 VStack(spacing: 22) {
+                    if let onClose {
+                        HStack {
+                            Spacer()
+                            Button("取消", action: onClose)
+                                .font(.subheadline.weight(.medium))
+                        }
+                        .padding(.bottom, -14)
+                    }
                     header
                     formCard
                     if !errorText.isEmpty {
@@ -183,6 +200,8 @@ struct PairView: View {
         Task {
             if let err = await model.pair(address: addr, code: codeValue, name: deviceName) {
                 errorText = err
+            } else {
+                onClose?()
             }
         }
     }

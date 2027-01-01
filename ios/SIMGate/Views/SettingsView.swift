@@ -11,6 +11,17 @@ struct SettingsView: View {
         NavigationStack {
             List {
                 Section("设备") {
+                    NavigationLink {
+                        DeviceListView()
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(model.currentDevice?.title ?? "未选择设备")
+                                .foregroundColor(.primary)
+                            Text("当前设备 · 已配对 \(model.devices.count) 台，点击切换")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
                     infoRow("名称", model.info?.name ?? "—")
                     infoRow("运营商", model.status?.modem?.op ?? "—")
                     infoRow("信号", signalText)
@@ -134,11 +145,11 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Button("解除配对", role: .destructive) {
+                    Button("解除当前设备配对", role: .destructive) {
                         showUnpair = true
                     }
                 } footer: {
-                    Text("解除后本机将删除访问令牌。设备上的已配对客户端可以在网页控制台的「设备」页移除。")
+                    Text("只删除当前设备的访问令牌与本地通话记录，其他已配对设备保留并自动切换；设备上的已配对客户端可以在网页控制台的「设备」页移除。")
                 }
 
                 Section {
@@ -156,11 +167,11 @@ struct SettingsView: View {
             .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
             .navigationTitle("设置")
             .onDisappear { model.stopSoundPreview() }
-            .confirmationDialog("确定解除配对？", isPresented: $showUnpair, titleVisibility: .visible) {
+            .confirmationDialog("确定解除当前设备的配对？", isPresented: $showUnpair, titleVisibility: .visible) {
                 Button("解除配对", role: .destructive) { model.unpair() }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("本机需要重新输入配对码才能再次连接。")
+                Text("仅删除「\(model.currentDevice?.title ?? "当前设备")」在本机的访问令牌；需要重新输入配对码才能再次连接这台设备。其他已配对设备不受影响。")
             }
         }
     }

@@ -34,6 +34,11 @@ enum ConnectionState: Equatable {
 final class AppModel: ObservableObject {
     // UI state
     @Published var paired = false
+    /// Remembered devices (Keychain-backed) and the active one. Switching
+    /// reuses each device's own token/CA; only one device is connected at a
+    /// time.
+    @Published var devices: [PairedDevice] = []
+    @Published var currentDeviceID: String?
     @Published var info: DeviceInfo?
     @Published var status: StatusResponse?
     @Published var simInfo: SIMInfo?
@@ -166,9 +171,29 @@ final class AppModel: ObservableObject {
     private var contactNames: [String: String] = [:]
     private var contactsFetched = false
 
-    private let historyKey = "simgate.history"
-    private let ackedSMSKey = "simgate.ackedSMS"
-    private let ackedMissedKey = "simgate.ackedMissed"
+    static let legacyDeviceID = "legacy"
+    var currentDevice: PairedDevice? {
+        guard let id = currentDeviceID else { return nil }
+        return devices.first { $0.id == id }
+    }
+    /// True while a call is dialing / ringing / active; switching or pairing
+    /// another device is blocked until it is hung up.
+    var hasActiveCall: Bool {
+        focusCall != nil || ringingCallID != nil || !calls.isEmpty
+    }
+
+    private let devicesKeychainKey = "devices"
+    private let currentDeviceKeychainKey = "currentDevice"
+    /// Per-device local data (call history, read/unread IDs). The device
+    /// migrated from the single-device layout keeps the original unsuffixed
+    /// keys; every other remembered device appends its own id.
+    private var deviceKeySuffix: String {
+        guard let id = currentDeviceID, id != Self.legacyDeviceID else { return "" }
+        return ".\(id)"
+    }
+    private var historyKey: String { "simgate.history" + deviceKeySuffix }
+    private var ackedSMSKey: String { "simgate.ackedSMS" + deviceKeySuffix }
+    private var ackedMissedKey: String { "simgate.ackedMissed" + deviceKeySuffix }
     private let keepAliveKey = "simgate.keepAlive"
     private let batterySaverKey = "simgate.batterySaver"
     private let ringtoneKey = "simgate.ringtone"
@@ -178,26 +203,8 @@ final class AppModel: ObservableObject {
     // MARK: - Init / persistence
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: "simgate.history"),
-           let list = try? JSONDecoder().decode([HistoryEntry].self, from: data) {
-            history = list
-        }
-        // Unread state is tracked locally (see unreadSMSCount / unseenMissedCount).
-        if let ids = UserDefaults.standard.stringArray(forKey: ackedSMSKey) {
-            ackedSMSIDs = Set(ids)
-        } else {
-            // First launch with badges: treat SMS already on the device as seen
-            // so old conversations do not flood the badge.
-            needsSMSBaseline = true
-        }
-        if let ids = UserDefaults.standard.stringArray(forKey: ackedMissedKey) {
-            ackedMissedIDs = Set(ids)
-        } else {
-            // Upgrade from a version without badges: the existing Recents list
-            // has already been visible, so do not count its missed calls.
-            ackedMissedIDs = Set(history.filter { $0.outcome == "missed" }.map { $0.id })
-            UserDefaults.standard.set(Array(ackedMissedIDs), forKey: ackedMissedKey)
-        }
+        loadDeviceRegistry()
+        loadScopedState()
         if UserDefaults.standard.object(forKey: "simgate.keepAlive") != nil {
             keepAliveEnabled = UserDefaults.standard.bool(forKey: "simgate.keepAlive")
         }
@@ -223,12 +230,11 @@ final class AppModel: ObservableObject {
             useSystemCallUI = region != "CN"
         }
 
-        if let base = Keychain.string("base"), let token = Keychain.string("token"),
-           !base.isEmpty, !token.isEmpty {
-            let ca = Keychain.get("ca")
-            baseURLText = base
-            api = APIClient(base: base, token: token, ca: ca)
+        if let cur = currentDevice {
+            baseURLText = cur.base
+            api = APIClient(base: cur.base, token: cur.token, ca: cur.ca)
             paired = true
+            mirrorLegacyKeychain(cur)
         }
         appIconName = UIApplication.shared.alternateIconName
         Notifier.shared.requestPermission()
@@ -291,6 +297,103 @@ final class AppModel: ObservableObject {
         if let data = try? JSONEncoder().encode(history) {
             UserDefaults.standard.set(data, forKey: historyKey)
         }
+    }
+
+    // MARK: - Paired devices
+
+    /// Load the remembered devices from the Keychain. Older installs stored a
+    /// single `base` / `token` / `ca` set; migrate it to a one-device list
+    /// under the fixed `legacy` id so its local history and unread state keep
+    /// working under the original unsuffixed keys.
+    private func loadDeviceRegistry() {
+        if let data = Keychain.get(devicesKeychainKey),
+           let list = try? JSONDecoder().decode([PairedDevice].self, from: data),
+           !list.isEmpty {
+            devices = list
+            if let saved = Keychain.string(currentDeviceKeychainKey),
+               list.contains(where: { $0.id == saved }) {
+                currentDeviceID = saved
+            } else {
+                currentDeviceID = list.first?.id
+            }
+            return
+        }
+        if let base = Keychain.string("base"), let token = Keychain.string("token"),
+           !base.isEmpty, !token.isEmpty {
+            let legacy = PairedDevice(id: Self.legacyDeviceID, base: base, token: token,
+                                      ca: Keychain.get("ca"))
+            devices = [legacy]
+            currentDeviceID = legacy.id
+            saveDeviceRegistry()
+        }
+    }
+
+    private func saveDeviceRegistry() {
+        if let data = try? JSONEncoder().encode(devices) {
+            Keychain.set(data, for: devicesKeychainKey)
+        }
+        if let id = currentDeviceID, !id.isEmpty {
+            Keychain.setString(id, currentDeviceKeychainKey)
+        } else {
+            Keychain.delete(currentDeviceKeychainKey)
+        }
+    }
+
+    /// Keep the single-device keys in sync with the active device. The
+    /// embedded device-admin WebView still reads `token` / `ca` from them.
+    private func mirrorLegacyKeychain(_ device: PairedDevice?) {
+        guard let device else {
+            Keychain.delete("base")
+            Keychain.delete("token")
+            Keychain.delete("ca")
+            return
+        }
+        Keychain.setString(device.base, "base")
+        Keychain.setString(device.token, "token")
+        if let ca = device.ca {
+            Keychain.set(ca, for: "ca")
+        } else {
+            Keychain.delete("ca")
+        }
+    }
+
+    /// Load call history and unread-ID sets for the active device.
+    private func loadScopedState() {
+        if let data = UserDefaults.standard.data(forKey: historyKey),
+           let list = try? JSONDecoder().decode([HistoryEntry].self, from: data) {
+            history = list
+        } else {
+            history = []
+        }
+        // Unread state is tracked locally (see unreadSMSCount / unseenMissedCount).
+        if let ids = UserDefaults.standard.stringArray(forKey: ackedSMSKey) {
+            ackedSMSIDs = Set(ids)
+            needsSMSBaseline = false
+        } else {
+            // First sync on this device: treat SMS already on the device as
+            // seen so old conversations do not flood the badge.
+            ackedSMSIDs = []
+            needsSMSBaseline = true
+        }
+        if let ids = UserDefaults.standard.stringArray(forKey: ackedMissedKey) {
+            ackedMissedIDs = Set(ids)
+        } else {
+            // Upgrade from a version without badges: the existing Recents list
+            // has already been visible, so do not count its missed calls.
+            ackedMissedIDs = Set(history.filter { $0.outcome == "missed" }.map { $0.id })
+            UserDefaults.standard.set(Array(ackedMissedIDs), forKey: ackedMissedKey)
+        }
+        unreadSMSCount = 0
+        unseenMissedCount = 0
+    }
+
+    /// Delete one device's local call history and unread bookkeeping.
+    private func clearScopedState(for deviceID: String) {
+        let suffix = deviceID == Self.legacyDeviceID ? "" : ".\(deviceID)"
+        let d = UserDefaults.standard
+        d.removeObject(forKey: "simgate.history" + suffix)
+        d.removeObject(forKey: "simgate.ackedSMS" + suffix)
+        d.removeObject(forKey: "simgate.ackedMissed" + suffix)
     }
 
     // MARK: - Boot & loops
@@ -438,6 +541,7 @@ final class AppModel: ObservableObject {
             do {
                 for try await ev in api.events() {
                     if Task.isCancelled { return }
+                    guard self.api === api else { return }
                     connection = .online
                     reconnectSeconds = 0
                     handleEvent(ev)
@@ -537,24 +641,36 @@ final class AppModel: ObservableObject {
     }
 
     func refreshInfo() async {
-        guard let api else { return }
+        guard let client = api else { return }
         do {
-            info = try await api.info()
+            let fresh = try await client.info()
+            guard api === client else { return }
+            info = fresh
+            // Remember the device-reported name for the device list (only when
+            // the response still belongs to the active device).
+            if let name = fresh.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+               let idx = devices.firstIndex(where: { $0.id == currentDeviceID }),
+               devices[idx].deviceName != name {
+                devices[idx].deviceName = name
+                saveDeviceRegistry()
+            }
         } catch {
             // /info is unauthenticated; connectivity is tracked by refreshStatus.
         }
     }
 
     func refreshStatus() async {
-        guard let api else { return }
+        guard let client = api else { return }
         do {
-            let r = try await api.status()
+            let r = try await client.status()
+            guard api === client else { return }
             connection = .online
             status = r
             applyCalls(r.calls)
         } catch let e as APIError where e.status == 401 {
-            handleUnauthorized()
+            handleUnauthorized(from: client)
         } catch {
+            guard api === client else { return }
             if connection.isOnline || connection == .connecting {
                 connection = .offline(Self.shortError(error))
             }
@@ -562,12 +678,13 @@ final class AppModel: ObservableObject {
     }
 
     func refreshSMS() async {
-        guard let api else { return }
+        guard let client = api else { return }
         do {
-            let list = try await api.smsList()
+            let list = try await client.smsList()
+            guard api === client else { return }
             applySMSList(list)
         } catch let e as APIError where e.status == 401 {
-            handleUnauthorized()
+            handleUnauthorized(from: client)
         } catch {
             // Ignore transient failures; next poll retries.
         }
@@ -576,11 +693,14 @@ final class AppModel: ObservableObject {
     /// SIM slot snapshot (dual-SIM picker for outgoing SMS). Failures keep the
     /// last known value; old devices without /api/v1/sim simply stay nil.
     func refreshSIMInfo() async {
-        guard let api else { return }
+        guard let client = api else { return }
         do {
-            if let info = try await api.simInfo() { simInfo = info }
+            if let sim = try await client.simInfo() {
+                guard api === client else { return }
+                simInfo = sim
+            }
         } catch let e as APIError where e.status == 401 {
-            handleUnauthorized()
+            handleUnauthorized(from: client)
         } catch {
             // Ignore transient failures.
         }
@@ -1535,6 +1655,9 @@ final class AppModel: ObservableObject {
         guard trimmedCode.count == 6, trimmedCode.allSatisfy({ $0.isNumber }) else {
             return "请输入 6 位数字配对码"
         }
+        if hasActiveCall {
+            return "正在通话中，请先挂断再配对或切换设备"
+        }
         pairing = true
         defer { pairing = false }
 
@@ -1545,46 +1668,94 @@ final class AppModel: ObservableObject {
         let client = APIClient(base: base, token: nil, ca: ca)
         do {
             let resp = try await client.pair(code: trimmedCode, name: name.isEmpty ? "iPhone" : name)
-            Keychain.setString(base, "base")
-            Keychain.setString(resp.token, "token")
-            if let ca {
-                Keychain.set(ca, for: "ca")
+            teardownActiveSession()
+            let device: PairedDevice
+            if let idx = devices.firstIndex(where: { $0.base.caseInsensitiveCompare(base) == .orderedSame }) {
+                // Re-pairing a known address refreshes its token in place
+                // (keeps the custom name and the device's local history).
+                devices[idx].token = resp.token
+                devices[idx].ca = ca
+                device = devices[idx]
             } else {
-                Keychain.delete("ca")
+                device = PairedDevice(id: UUID().uuidString.lowercased(), base: base,
+                                      token: resp.token, ca: ca)
+                devices.append(device)
             }
-            api = APIClient(base: base, token: resp.token, ca: ca)
-            baseURLText = base
-            paired = true
-            booted = false
-            connection = .connecting
-            info = nil
-            status = nil
-            simInfo = nil
-            sms = []
-            calls = []
-            focusCall = nil
-            callScreenPresented = false
-            liveCallIDs = []
-            callInfoMap = [:]
-            connectedForCall = [:]
-            historyRecorded = []
-            declinedIDs = []
-            answeredAt = [:]
-            endingCall = nil
-            endingTask?.cancel()
-            knownSMSIDs = []
-            smsInitialized = false
-            audioCallID = nil
-            audioUnavailableCallID = nil
-            keepAlive.enabled = keepAliveEnabled
-            await boot()
+            currentDeviceID = device.id
+            saveDeviceRegistry()
+            if activateCurrentDevice() {
+                await boot()
+            }
             return nil
         } catch {
             return "配对失败：\(Self.shortError(error))"
         }
     }
 
+    /// Switch the active connection to another remembered device. Returns an
+    /// error message for the UI, or nil on success.
+    func switchDevice(to id: String) async -> String? {
+        guard id != currentDeviceID else { return nil }
+        guard devices.contains(where: { $0.id == id }) else { return "设备不存在" }
+        guard !pairing else { return "正在配对中，请稍候" }
+        if hasActiveCall { return "正在通话中，请先挂断再切换设备" }
+        teardownActiveSession()
+        currentDeviceID = id
+        saveDeviceRegistry()
+        if activateCurrentDevice() {
+            await boot()
+        }
+        return nil
+    }
+
+    /// Remove one remembered device. Removing the active device behaves like
+    /// 解除配对 (its token is deleted and the next device, if any, becomes
+    /// active); other devices are only forgotten locally.
+    func removeDevice(_ id: String) {
+        guard devices.contains(where: { $0.id == id }) else { return }
+        if id == currentDeviceID {
+            unpair()
+        } else {
+            devices.removeAll { $0.id == id }
+            clearScopedState(for: id)
+            saveDeviceRegistry()
+        }
+    }
+
+    /// Custom label for a remembered device; blank restores the default name.
+    func renameDevice(_ id: String, to name: String) {
+        guard let idx = devices.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        devices[idx].alias = trimmed.isEmpty ? nil : trimmed
+        saveDeviceRegistry()
+    }
+
+    /// 解除当前设备的配对：删除它的令牌与本地记录；如果还配对过其他设备，
+    /// 自动切换到下一台，否则回到未配对页。
     func unpair() {
+        guard let curID = currentDeviceID else { return }
+        teardownActiveSession()
+        clearScopedState(for: curID)
+        devices.removeAll { $0.id == curID }
+        currentDeviceID = devices.first?.id
+        saveDeviceRegistry()
+        // Clear what belonged to the removed device before loading the next.
+        history = []
+        ackedSMSIDs = []
+        ackedMissedIDs = []
+        visibleSMSPeer = nil
+        unreadSMSCount = 0
+        unseenMissedCount = 0
+        pairing = false
+        if activateCurrentDevice() {
+            Task { @MainActor [weak self] in await self?.boot() }
+        }
+    }
+
+    /// Stop everything tied to the active connection (loops, audio, ringing,
+    /// CallKit) and reset in-memory session state. Stored devices and their
+    /// tokens are left alone so another device can be attached afterwards.
+    private func teardownActiveSession() {
         eventsTask?.cancel()
         eventsTask = nil
         pollTask?.cancel()
@@ -1597,55 +1768,79 @@ final class AppModel: ObservableObject {
         if let id = ringingCallID { Notifier.shared.cancelIncomingCall(id) }
         for c in calls { CallKitBridge.shared.endCall(callID: c.id) }
         if let id = ringingCallID { CallKitBridge.shared.endCall(callID: id) }
+        for (_, watchdog) in callKitWatchdogs { watchdog.cancel() }
+        callKitWatchdogs = [:]
+        callKitPending = []
+        ringingCallID = nil
         hangingUpIDs = []
         endingCall = nil
         endingTask?.cancel()
+        endingTask = nil
         keepAlive.disable()
         keepAlive.enabled = keepAliveEnabled
 
-        Keychain.delete("token")
-        Keychain.delete("base")
-        Keychain.delete("ca")
-
         api = nil
-        paired = false
         booted = false
         info = nil
         status = nil
         simInfo = nil
         sms = []
         calls = []
+        focusCall = nil
+        callScreenPresented = false
         liveCallIDs = []
         callInfoMap = [:]
         connectedForCall = [:]
         historyRecorded = []
         declinedIDs = []
-        ringingCallID = nil
-        focusCall = nil
-        callScreenPresented = false
+        answeredAt = [:]
+        knownSMSIDs = []
+        smsInitialized = false
         audioCallID = nil
         audioUnavailableCallID = nil
         audioNotice = nil
         dtmfError = nil
-        knownSMSIDs = []
-        smsInitialized = false
+        lastCallScreenClosedAt = nil
         connection = .connecting
         reconnectSeconds = 0
         regionCache = [:]
         regionRequested = []
-        history = []
-        saveHistory()
-        // Fresh pairing: start unread tracking from scratch.
-        ackedSMSIDs = []
-        ackedMissedIDs = []
+        smsIntentIDs = [:]
+        dialIntent = nil
         visibleSMSPeer = nil
-        needsSMSBaseline = true
-        UserDefaults.standard.removeObject(forKey: ackedSMSKey)
-        UserDefaults.standard.removeObject(forKey: ackedMissedKey)
-        unreadSMSCount = 0
-        unseenMissedCount = 0
-        applyBadge(0)
-        baseURLText = "https://192.168.9.1:8443"
+    }
+
+    /// Point the client at the device stored for `currentDeviceID`
+    /// (synchronous part). Returns true when a device is attached; callers
+    /// then await `boot()` to start connecting.
+    @discardableResult
+    private func activateCurrentDevice() -> Bool {
+        guard let dev = currentDevice else {
+            api = nil
+            paired = false
+            baseURLText = "https://192.168.9.1:8443"
+            connection = .connecting
+            reconnectSeconds = 0
+            mirrorLegacyKeychain(nil)
+            history = []
+            ackedSMSIDs = []
+            ackedMissedIDs = []
+            visibleSMSPeer = nil
+            unreadSMSCount = 0
+            unseenMissedCount = 0
+            applyBadge(0)
+            return false
+        }
+        baseURLText = dev.base
+        api = APIClient(base: dev.base, token: dev.token, ca: dev.ca)
+        paired = true
+        booted = false
+        connection = .connecting
+        reconnectSeconds = 0
+        mirrorLegacyKeychain(dev)
+        loadScopedState()
+        recomputeBadge()
+        return true
     }
 
     func setKeepAlive(_ on: Bool) {
@@ -1737,9 +1932,26 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func handleUnauthorized() {
-        lastError = "配对已失效，请重新配对"
-        unpair()
+    /// A 401 from the active device: forget only that device (its token is
+    /// stale) and fall back to the next remembered one, if any. Responses from
+    /// an older client after a switch are ignored.
+    private func handleUnauthorized(from client: APIClient) {
+        guard api === client, paired, let cur = currentDevice else { return }
+        lastError = "「\(cur.title)」的配对已失效，请重新配对"
+        teardownActiveSession()
+        clearScopedState(for: cur.id)
+        devices.removeAll { $0.id == cur.id }
+        currentDeviceID = devices.first?.id
+        saveDeviceRegistry()
+        history = []
+        ackedSMSIDs = []
+        ackedMissedIDs = []
+        visibleSMSPeer = nil
+        unreadSMSCount = 0
+        unseenMissedCount = 0
+        if activateCurrentDevice() {
+            Task { @MainActor [weak self] in await self?.boot() }
+        }
     }
 
     // MARK: - Helpers

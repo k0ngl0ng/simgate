@@ -197,6 +197,33 @@ struct HistoryEntry: Codable, Identifiable {
     var duration: Int
 }
 
+/// One paired device remembered on this phone. Each carries its own address,
+/// bearer token and pinned CA (stored as a JSON array in Keychain `devices`),
+/// so switching between devices never needs re-pairing. Only the active
+/// device is connected at a time.
+struct PairedDevice: Codable, Identifiable, Equatable {
+    var id: String
+    var base: String
+    var token: String
+    var ca: Data?
+    /// Device-reported name from /api/v1/info (e.g. "changxing60").
+    var deviceName: String?
+    /// User-defined label; takes precedence over `deviceName` / host.
+    var alias: String?
+
+    /// Label shown in Settings and the device list.
+    var title: String {
+        if let a = alias?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty { return a }
+        if let n = deviceName?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty { return n }
+        return host
+    }
+
+    /// Host part of `base`, used as a fallback label and in the admin view.
+    var host: String {
+        URLComponents(string: base)?.host ?? base
+    }
+}
+
 /// Bottom tab selection (kept in AppModel so deep links / contacts can jump
 /// straight to a tab).
 enum AppTab: Hashable {
