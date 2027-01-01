@@ -272,7 +272,7 @@
   - `internal/modem/mock.go`：实现 `SIMInfo`（单槽）与 `SendSMSOnCard`，便于测试。
   - `internal/server/server.go`：新增 `GET /api/v1/sim`；`POST /api/v1/sms` 增可选 `card`（`0|1`；非法 400；后端不支持 400；幂等哈希含 `card`，同 `request_id` 换卡 409）；diag 带 `card=`。
   - 测试：`battery_test.go`（放电/充电/满电/停充/无电池/无 type 文件/非法容量）、`sim_test.go`（双卡/空槽/旧固件回退/`e5ToSMS` 带卡）、`sim_card_test.go`（`/sim`、`/battery`、`/status.battery`、`features`、带卡发送、非法卡、幂等换卡冲突）；`go vet ./...`、`go test ./...` 通过。
-  - 二进制：`bin/simgated-linux-arm64`（9,765,024 B，md5 `e8f6088baa548509f04f08cc5cab2240`，`simgated version` 0.9.7）。**尚未安装到设备**：当时 PC 不在设备局域网（`192.168.9.1` ping/SSH 超时，PC 接的是 ImmortalWrt-5G `192.168.30.x`）。
+  - 二进制：`bin/simgated-linux-arm64`（9,765,024 B，md5 `e8f6088baa548509f04f08cc5cab2240`，`simgated version` 0.9.7）。**尚未安装到设备**：当时 PC 不在设备局域网（`192.168.9.1` ping/SSH 超时，PC 接的是 ImmortalWrt-5G `192.168.30.x`）。**2026-01-02 07:29 已装到畅行60**：含上游 `45098af` 重编，md5 `7c5623481c3df1da20105b23681a37c4`，旧 0.9.6 备份 `/root/simgated.prev-8583751d5188b3905522f3e5220389d3`，`/api/v1/battery` 实测 74% Charging（详见 `CHANGES-2027-01-02.md`）。
 - iOS 0.9.13（`MARKETING_VERSION` 0.9.12 → **0.9.13**）：
   - `Models.swift`：`BatteryStatus`、`SIMSlot`/`SIMInfo`/`SIMInfoResponse`；`StatusResponse.battery`；`SMS.card/sim`；`DeviceFeatures.battery/sms_card`。
   - `APIClient.swift`：`simInfo()`（GET `api/v1/sim`）；`sendSMS(..., card:)`（body 可选 `card`）。

@@ -30,7 +30,7 @@
 
 | 文件 | 大小 | 内容 |
 |---|---|---|
-| `/etc/e5/simgate-backup.tar.gz` | 约 4.4 MB（2026-12-31 升级 --backup 刷新；含 0.9.6 二进制；`/etc/simgate` 已清理掉早期手工部署的 `simgated.bak.old` / `simgated.bak.prev`） | `etc/config/` 全部、`etc/simgate/`（`state.json` + `tls/` CA 与证书）、`etc/sysupgrade.conf`、`etc/init.d/simgated`、`etc/rc.d/S95simgated`、`etc/rc.d/K10simgated`、`usr/bin/simgated` |
+| `/etc/e5/simgate-backup.tar.gz` | 4,378,842 B（2026-01-02 升级 --backup 刷新；含 0.9.7 二进制；`/etc/simgate` 已清理掉早期手工部署的 `simgated.bak.old` / `simgated.bak.prev`） | `etc/config/` 全部、`etc/simgate/`（`state.json` + `tls/` CA 与证书）、`etc/sysupgrade.conf`、`etc/init.d/simgated`、`etc/rc.d/S95simgated`、`etc/rc.d/K10simgated`、`usr/bin/simgated` |
 | `/etc/e5/openclash-backup.tar.gz` | 22.7 MB | `etc/openclash/`（内核 `core/clash_meta`、`config/kitty.yaml`、自定义规则等）、`etc/config/openclash`、`etc/init.d/openclash` |
 | `/etc/e5/ufi-backup.tar.gz` | 124.5 KB | UFI-TOOLS 插件的 `etc/config/ufi_tools`、`etc/ufi-tools/`、`etc/init.d/ufi-tools`、rc.d 链接、**补丁版** `main.js`/`index.html`、`socket.so`（详见 [`DEVICE-FLASH-RESTORE.md`](DEVICE-FLASH-RESTORE.md)） |
 | `/etc/e5/ufi-tools-1.3.3-r15.apk` / `ufi-patch-1.3.3.py` | 3.2 MB / — | UFI-TOOLS 1.3.3-r15 离线安装包（同 Release `vendor-ufi-tools-1.3.3-r15`）与其前端 QCI 补丁脚本（幂等） |
@@ -43,7 +43,7 @@
 
 ### 1.3 SIMGate 运行信息
 
-- 二进制：`/usr/bin/simgated`（linux/arm64，Go 交叉编译 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/simgated.new ./cmd/simgated`；当前版本 0.9.6，`simgated version` 可核对；`/etc/simgate/webpush/` 存 VAPID 密钥与订阅）
+- 二进制：`/usr/bin/simgated`（linux/arm64，Go 交叉编译 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/simgated.new ./cmd/simgated`；当前版本 0.9.7（2026-01-02 安装，md5 `7c5623481c3df1da20105b23681a37c4`，旧 0.9.6 备份 `/root/simgated.prev-8583751d5188b3905522f3e5220389d3`），`simgated version` 可核对；`/etc/simgate/webpush/` 存 VAPID 密钥与订阅）
 - 安装/升级/回滚：`deploy/install-e5.sh`（设备上 `sh /tmp/install-e5.sh /tmp/simgated.new --backup`；`--rollback` 回滚到 `/root/simgated.prev-<md5>`），上传与验收步骤见 [`DEVICE-DEPLOY.md`](DEVICE-DEPLOY.md)
 - 音频配置 `/etc/config/e5-audio`：`enabled='1'`、`volume='5'`、`call_volume='15'`（通话最大音量；`volume` 为媒体/铃声档），安装脚本会写；升级后 `uci show e5-audio` 核对
 - 启动脚本：`/etc/init.d/simgated`（procd，`START=95`，开机自启 `S95simgated`），实际命令：
@@ -70,7 +70,7 @@
 ### 1.5 iOS App
 
 - 源码 `ios/`，CI `.github/workflows/ios.yml`（`macos-15-intel`）打未签名 IPA，版本 `MARKETING_VERSION` 在 pbxproj，构建号 = Actions run 序号。
-- 当前发布：**v0.9.15 build 65（多设备配对记忆与切换：设置 → 设备顶部 → 已配对设备，点选切换/改名/删除/配对新的设备；此前 v0.9.14 配对页不再显示热点口令、v0.9.13 拨号/通话页设备电量、短信卡1/卡2 选择，v0.9.12 设备后台内嵌，v0.9.11 配对带实例 ID；设备端二进制 0.9.6 已装，0.9.7（电量/双卡接口）已编译待安装，另装有 UFI-TOOLS 1.3.3-r15 插件）** — https://github.com/k0ngl0ng/simgate/releases/tag/v0.9.15
+- 当前发布：**v0.9.15 build 65（多设备配对记忆与切换：设置 → 设备顶部 → 已配对设备，点选切换/改名/删除/配对新的设备；此前 v0.9.14 配对页不再显示热点口令、v0.9.13 拨号/通话页设备电量、短信卡1/卡2 选择，v0.9.12 设备后台内嵌，v0.9.11 配对带实例 ID；设备端二进制 0.9.7（电量 / 双卡短信接口 / LYM-10K 音频支持）已装到畅行60（2026-01-02），另装有 UFI-TOOLS 1.3.3-r15 插件）** — https://github.com/k0ngl0ng/simgate/releases/tag/v0.9.15
 - 本地 IPA 存档：`SIMGate-unsigned-ipa/SIMGate-0.9.15-build65.ipa`（1,594,141 B，md5 `bbda1570eb2ddc644788a59191d6e228`；已被 `.gitignore` 忽略，只通过 Release 分发）
 - Sideloadly 安装时 **Bundle ID 必须保持 `com.simgate.app`**（分享扩展是 `com.simgate.app.share`，改主 ID 扩展装不上）；免费 Apple ID 签名 7 天需重装。
 

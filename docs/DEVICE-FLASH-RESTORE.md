@@ -17,7 +17,7 @@
 
 | 文件（`/etc/e5/`） | 大小（2026-12-31 生成） | 内容 |
 |---|---|---|
-| `simgate-backup.tar.gz` | 4,368,928 B | `etc/config/` 全量快照、`etc/simgate/`（state + tls + webpush）、`etc/init.d/simgated`、`etc/rc.d/*simgated`、`usr/bin/simgated`(0.9.6)、`etc/sysupgrade.conf` |
+| `simgate-backup.tar.gz` | 4,378,842 B（2026-01-02 刷新） | `etc/config/` 全量快照、`etc/simgate/`（state + tls + webpush）、`etc/init.d/simgated`、`etc/rc.d/*simgated`、`usr/bin/simgated`(0.9.7)、`etc/sysupgrade.conf` |
 | `ufi-backup.tar.gz` | 124.5 KB | `etc/config/ufi_tools`、`etc/ufi-tools/`（state.json、uploads）、`etc/init.d/ufi-tools`、`etc/rc.d/S92ufi-tools`、`etc/rc.d/K15ufi-tools`、**补丁后**的 `usr/share/ufi-tools/www/script/main.js` 与 `index.html`、`usr/lib/ucode/socket.so`、`lib/apk/packages/ucode-mod-socket.list` |
 | `ufi-tools-1.3.3-r15.apk` | 3,384,213 B（sha256 `ffd260f3…aa3df2`，同 GitHub Release `vendor-ufi-tools-1.3.3-r15`） | 第三方插件安装包（aarch64_generic） |
 | `ufi-patch-1.3.3.py` | — | 幂等补丁脚本（`deploy/ufi/patch_ufi_133.py` 的设备副本），重装/升级插件后重打 QCI 适配补丁 |
@@ -27,7 +27,7 @@
 
 ## 1. 设备当前自装组件清单（2026-12-31）
 
-### 1.1 simgated（设备端 0.9.6）
+### 1.1 simgated（设备端 0.9.7；2026-01-02 升级）
 
 | 项 | 路径 / 值 | `--update` 后 |
 |---|---|---|
@@ -118,7 +118,7 @@ tar -xzf /etc/e5/simgate-backup.tar.gz -C / usr/bin/simgated etc/init.d/simgated
 /etc/init.d/simgated enable && /etc/init.d/simgated start
 ```
 
-验证：`/usr/bin/simgated version`（0.9.6）、`wget -qO- http://127.0.0.1:8080/api/v1/info | head -c 300`；
+验证：`/usr/bin/simgated version`（0.9.7）、`wget -qO- http://127.0.0.1:8080/api/v1/info | head -c 300`；
 手机 App、主屏 PWA 的旧 token 继续有效，**不用重新信任 CA 或重新配对**；`/api/v1/push/key` 里 `subs` 与升级前一致。
 
 ### 3.2 恢复 UFI-TOOLS
@@ -153,7 +153,7 @@ chmod +x /etc/init.d/ufi-tools
 
 ```sh
 # simgated
-/usr/bin/simgated version                                   # simgated 0.9.6
+/usr/bin/simgated version                                   # simgated 0.9.7
 pidof simgated
 wget -qO- http://127.0.0.1:8080/api/v1/info | head -c 300
 wget -qS -O /dev/null http://127.0.0.1:8443/ 2>&1 | head -3  # 旧书签/明文应 302 到 https

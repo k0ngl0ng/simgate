@@ -91,7 +91,7 @@ PowerShell 里把 `C:/` 写成 `C:\`、把 `$VAR` 写成 `$env:VAR` 或直接写
 | `$CX/ufi/run_read.sh` / `run_flash.sh` / `run_flash2.sh` / `run_boot.sh` | — | BROM 读取/关 AVB/第二台全量备份/写 boot 的现成脚本 |
 | `$CX/ufi/backup/`、`backup2/` | 原厂分区镜像 | 已刷过的两台机器的备份（**含设备身份信息，勿公开**） |
 | `$CX/ufi/patched.img` | 67,108,864 B | 第一台 `boot_b` 的 Magisk 修补镜像（**只对第一台有效，新机勿直接套用**） |
-| `$SG/bin/simgated-linux-arm64` | 9,765,024 B，md5 `e8f6088baa548509f04f08cc5cab2240` | 设备端 0.9.7 预编译二进制（**不入库**，其他电脑按 §4.2 自编译或从本机拷） |
+| `$SG/bin/simgated-linux-arm64` | 9,765,024 B，md5 `7c5623481c3df1da20105b23681a37c4` | 设备端 0.9.7 预编译二进制（**不入库**，其他电脑按 §4.2 自编译或从本机拷） |
 | `$SG/deploy/install-e5.sh`、`simgated-e5.init` | — | 设备端安装脚本 / procd 启动脚本 |
 | `$SG/deploy/ufi/patch_ufi_133.py` | — | UFI QCI 补丁（幂等，`--revert` 可还原） |
 | `$SG/SIMGate-unsigned-ipa/SIMGate-0.9.15-build65.ipa` | 1,594,141 B，md5 `bbda1570eb2ddc644788a59191d6e228` | iOS 安装包（已被 `.gitignore` 忽略，Release 同款） |
@@ -346,7 +346,7 @@ arecord -l | grep -E "hw:0,(9|18)" || echo "没有 e5 语音设备，这不是 e
 
 ### 4.2 二进制（本机已编好；需要重编再看）
 
-本机预编译：`$SG/bin/simgated-linux-arm64`（0.9.7，9,765,024 B，md5 `e8f6088baa548509f04f08cc5cab2240`）。换电脑/改代码后按下面重编：
+本机预编译：`$SG/bin/simgated-linux-arm64`（0.9.7，9,765,024 B，md5 `7c5623481c3df1da20105b23681a37c4`）。换电脑/改代码后按下面重编：
 
 ```sh
 W="$WS/_gotool"
@@ -644,7 +644,7 @@ simgated 单组件回滚：`sh /tmp/install-e5.sh --rollback`（恢复 `/root/si
 
 ```
 simgate/                                   SIMGate 仓库（k0ngl0ng/simgate）
-  bin/simgated-linux-arm64                 设备端 0.9.7 预编译（9,765,024 B，md5 e8f6088baa548509f04f08cc5cab2240；不入库）
+  bin/simgated-linux-arm64                 设备端 0.9.7 预编译（9,765,024 B，md5 7c5623481c3df1da20105b23681a37c4；不入库）
   deploy/install-e5.sh                     设备端安装/升级/回滚脚本
   deploy/simgated-e5.init                  设备端 procd 启动脚本（-name "Changxing-60" 在这里改）
   deploy/ufi/patch_ufi_133.py              UFI QCI 补丁（幂等）
