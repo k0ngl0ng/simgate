@@ -282,3 +282,15 @@
 - 双卡范围：**短信**可按条选卡（`e5-sms send ... CARD` 不切数据卡）；**拨号**暂不支持按次选卡——ModemManager 语音通道绑定当前激活卡（`sipc_wwan card=`），换卡需 `e5-sim 0|1` 重启 ModemManager 并切换数据连接，不适合每次拨号前做。
 - WiFi 中继（未做，方案）：设备 `wireless` 已有 `sta`（radio0 AP+STA，预置 `ImmortalWrt-5G`，`disabled=1`，`network=wan_wifi`），`network` 已有 `wan_wifi`（dhcp，metric 20）。需设备端加 `/api/v1/wifi`（扫描/连接/断开，`iw`/`iwinfo`+`uci`），把 `wan_wifi` metric 调到 5（WiFi 在线优先、断开回落蜂窝），App 设置页加入口；`wifi reload` 对热点/并发的影响需设备在线验证。
 - 产物：Actions run 61 success；`SIMGate-unsigned-ipa/SIMGate-0.9.13-build61.ipa`（1,533,126 B，md5 `3f586f6f3b1e28afd20df7f94830f42b`，Info.plist `0.9.13` / `CFBundleVersion` 61，SDK `iphoneos27.1`）；Release `v0.9.13` 已发布并上传资产；设备端二进制 `bin/simgated-linux-arm64`（md5 `e8f6088baa548509f04f08cc5cab2240`）待装。
+
+## 26. iOS v0.9.14（仅 iOS，2027-01-01）：配对页不再硬编码热点名与 WiFi 密码
+
+- 问题：`PairView`「如何配对」第 1 条写死了本机部署时的热点名与密码（`Changxing60-OpenWrt` / `12345678`），第 2 条与脚注也写死了 `192.168.9.1`。每台设备热点密码不同（安装器 `--wifi-key` 传入），明文展示也不合适。
+- 改动（`ios/SIMGate/Views/PairView.swift`）：
+  - 第 1 条 → 「手机先连上设备的热点（热点名与密码以部署时设置的为准）」
+  - 第 2 条 → 「在设备终端生成配对码：`simgated pair -ttl 3600`；也可以用手机浏览器打开 `http://<设备地址>:7681` 在网页终端里执行」
+  - 脚注 → `http://<设备地址>:8080`（原文 `192.168.9.1:8080`）
+  - 服务器地址输入框的默认值/占位 `https://192.168.9.1:8443` 保留（只是便捷填充，不涉及口令）。
+- 影响面：仅文案，无协议/设备端改动；不需要重新配对。
+- 版本：`MARKETING_VERSION` 0.9.13 → **0.9.14**；提交 `3145a09`（rebase 到 `45098af` LYM-10K 提交之上）。
+- 产物：Actions run 63（第 3 次尝试成功，前两次排队 15 分钟未分到 `xcode-27` runner 被取消）→ `SIMGate-unsigned-ipa/SIMGate-0.9.14-build63.ipa`（1,533,150 B，md5 `15626f7ec406ec64acb96ae30f63b509`，Info.plist `0.9.14` / `CFBundleVersion` 63，SDK `iphoneos27.1`）；二进制字符串校验：含「手机先连上设备的热点」，不含 `Changxing60-OpenWrt` 与 `12345678`；Release `v0.9.14` 已发布并上传资产。
