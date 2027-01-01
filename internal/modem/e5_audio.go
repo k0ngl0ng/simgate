@@ -119,13 +119,24 @@ const (
 	e5MuteADCGain   = "VBC ADC2 DG Set"
 	e5PaProfile     = "aw87xxx_profile_switch_0"
 	e5PaOff         = "3" // aw87xxx_profile_switch_0 index: 3 = Off
+	// LYM-10K (same E5 platform, no aw87xxx AOL amplifier): the handset runs
+	// on the codec EAR/HPL path and the speaker on AO, so the codec output
+	// mixer gates take the local output down instead of a PA profile.
+	e5EarHplSwitch = "EAR_HPL Mixer DACHPL Switch"
+	e5EarAolSwitch = "EAR_AOL Mixer DACAOL Switch"
+	e5AoAolSwitch  = "AO Mixer AOL Switch"
+	e5AoAorSwitch  = "AO Mixer AOR Switch"
 )
 
 // e5MuteControl is one mixer control pinned to a value while the bridge
-// carries the call.
+// carries the call. deferred controls are only asserted once the vendor voice
+// scene is ready: switching an output stage before the vendor has built its
+// route makes the vendor daemon's setup fail and the audio path never becomes
+// ready.
 type e5MuteControl struct {
-	name  string
-	value string
+	name     string
+	value    string
+	deferred bool
 }
 
 var (
@@ -136,37 +147,49 @@ var (
 	}
 	e5SavedControls = []string{
 		e5SwitchCapC, e5SwitchPCMPlay,
-		e5MuteADCGain, e5PaProfile,
-	}
-	// e5MuteControls silence the device itself while the bridge carries the
-	// call, at points DOWNSTREAM of the AP capture tap:
-	//
-	//   aw87xxx_profile_switch_0 "3" (Off)  shuts the AOL amplifier that the
-	//     vendor drives as the handset transducer on this board
-	//     (receiver-wiring=aol). The vendor's own teardown sets exactly this
-	//     profile ("set profile [Off]") after a call, so taking the PA down
-	//     mid-call is a state it already knows. Nothing in the VBC downlink
-	//     is touched, so hw:0,9 keeps delivering PCM.
-	//   VBC ADC2 DG Set "0,0"  the device microphone into the VBC uplink
-	//     mix — the vendor's own mic-mute value.
-	//
-	// Two tempting controls are WRONG and verified so on the device:
-	//   VBC DAC1 DSP MDG Set "1,1024" / VBC_DL_MUTE "1" are the vendor's
-	//     own downlink mute (its volume=0 state), but both sit UPSTREAM of
-	//     the capture tap: with them set, hw:0,9 delivers pure silence and
-	//     the iPhone hears nothing from the far end (call 191, all-zero
-	//     PCM). They must stay "0,1024" / "0".
-	//   VBC DAC1 DG Set "0,0" does not silence the audible path (the vendor
-	//     HAL notes the DG readback changed while the call stayed loud) —
-	//     0.9.2 used it and the handset stayed audible.
-	// The board Speaker Mute / Earpiece Mute switches are NOT used: toggling
-	// them while the voice scene is applied makes the DSP switch wedge and
-	// hw:0,9 dies with EIO for the rest of the call.
-	e5MuteControls = []e5MuteControl{
-		{e5MuteADCGain, "0,0"},
-		{e5PaProfile, e5PaOff},
+		e5MuteADCGain,
 	}
 )
+
+// e5MutePlanFor selects the local mute controls DOWNSTREAM of the AP capture
+// tap. Both boards mute the device microphone through the vendor's own mic
+// mute value VBC ADC2 DG Set "0,0" (immediately, it does not disturb the
+// vendor route setup).
+//
+// Changxing-60 (hasPA, receiver-wiring=aol): aw87xxx_profile_switch_0 "3"
+// (Off) shuts the AOL amplifier that drives the handset transducer. The
+// vendor's own teardown sets exactly this profile ("set profile [Off]") after
+// a call, so taking the PA down mid-call is a state it already knows.
+//
+// LYM-10K (no PA control): the vendor's CallAudio routes the handset through
+// the codec EAR_HPL mixer and the speaker through AO. Opening both codec
+// output mixer gates silences the local transducer without touching the VBC
+// downlink, so hw:0,9 keeps delivering PCM.
+//
+// Two tempting controls are WRONG and verified so on the Changxing-60:
+//
+//	VBC DAC1 DSP MDG Set "1,1024" / VBC_DL_MUTE "1" are the vendor's own
+//	  downlink mute (its volume=0 state), but both sit UPSTREAM of the
+//	  capture tap: with them set, hw:0,9 delivers pure silence and the phone
+//	  hears nothing from the far end. They must stay "0,1024" / "0".
+//	VBC DAC1 DG Set "0,0" does not silence the audible path — 0.9.2 used it
+//	  and the handset stayed audible.
+//
+// The board Speaker Mute / Earpiece Mute switches are NOT used: toggling them
+// while the voice scene is applied makes the DSP switch wedge and hw:0,9 dies
+// with EIO for the rest of the call.
+func e5MutePlanFor(hasPA bool) []e5MuteControl {
+	plan := []e5MuteControl{{e5MuteADCGain, "0,0", false}}
+	if hasPA {
+		return append(plan, e5MuteControl{e5PaProfile, e5PaOff, true})
+	}
+	return append(plan,
+		e5MuteControl{e5EarHplSwitch, "off", true},
+		e5MuteControl{e5EarAolSwitch, "off", true},
+		e5MuteControl{e5AoAolSwitch, "off", true},
+		e5MuteControl{e5AoAorSwitch, "off", true},
+	)
+}
 
 // e5VoiceCall is one entry of the vendor voice observer's call list. Its
 // direction uses ModemManager's words (outgoing / incoming) and its state
@@ -331,6 +354,14 @@ func amixerValues(names ...string) map[string]string {
 	return got
 }
 
+// e5HasControl reports whether the sound card exposes one mixer control. It is
+// used once per audio session to tell the boards apart (Changxing-60 carries
+// the aw87xxx AOL amplifier control, the LYM-10K does not).
+func e5HasControl(name string) bool {
+	_, ok := amixerValues(name)[name]
+	return ok
+}
+
 // tapProc is one arecord/aplay child bound to a voice PCM front-end.
 type tapProc struct {
 	cmd     *exec.Cmd
@@ -443,9 +474,11 @@ type e5Audio struct {
 	// voiceMu during one recycle killed the freshly respawned taps in turn
 	// (recAge=0.00s), looping for the rest of the call.
 	tapGen uint64
-	// paArmed becomes true in start(), once the vendor voice scene is ready:
-	// the PA is only taken Off from then on (see activeMutesLocked).
-	paArmed    bool
+	// sceneReady becomes true in start(), once the vendor voice scene is
+	// ready: deferred mutes are only asserted from then on (see
+	// activeMutesLocked).
+	sceneReady bool
+	mutes      []e5MuteControl
 	saved      map[string]string
 	closed     chan struct{}
 	once       sync.Once
@@ -604,11 +637,27 @@ func (e *E5) OpenAudio(ctx context.Context, callID string) (AudioSession, error)
 func (a *e5Audio) prepare() {
 	a.voiceMu.Lock()
 	defer a.voiceMu.Unlock()
+	// Pick the mute plan for this board: the Changxing-60 has the aw87xxx PA
+	// control, the LYM-10K mutes the codec output mixers instead.
+	a.mutes = e5MutePlanFor(e5HasControl(e5PaProfile))
+	names := append([]string{}, e5SavedControls...)
+	for _, m := range a.mutes {
+		dup := false
+		for _, n := range names {
+			if n == m.name {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			names = append(names, m.name)
+		}
+	}
 	// Read the saved mixer controls concurrently: each amixer call is a
-	// fresh process and seven serial spawns would delay the first PCM frame.
+	// fresh process and serial spawns would delay the first PCM frame.
 	var wg sync.WaitGroup
 	var savedMu sync.Mutex
-	for _, name := range e5SavedControls {
+	for _, name := range names {
 		wg.Add(1)
 		go func(name string) {
 			defer wg.Done()
@@ -626,19 +675,19 @@ func (a *e5Audio) prepare() {
 }
 
 // activeMutesLocked returns the mute controls that may be pinned right now.
-// The PA profile is held Off only from start() on: switching the amplifier to
-// Off while the vendor is still building the voice route (dialing / early
-// ringing-out) makes the vendor daemon's route setup fail and the audio path
-// never becomes ready (calls 192/193: "audio path not ready after 6000ms").
-// Once the scene is ready the vendor has already applied its route, and the
-// PA can be taken down. The caller holds voiceMu.
+// Deferred controls are held back until start(): switching an output stage
+// before the vendor has built the voice route (dialing / early ringing-out)
+// makes the vendor daemon's route setup fail and the audio path never becomes
+// ready (calls 192/193: "audio path not ready after 6000ms"). Once the scene is
+// ready the vendor has already applied its route, and the output can be taken
+// down. The caller holds voiceMu.
 func (a *e5Audio) activeMutesLocked() []e5MuteControl {
-	if a.paArmed {
-		return e5MuteControls
+	if a.sceneReady {
+		return a.mutes
 	}
-	out := make([]e5MuteControl, 0, len(e5MuteControls))
-	for _, m := range e5MuteControls {
-		if m.name == e5PaProfile {
+	out := make([]e5MuteControl, 0, len(a.mutes))
+	for _, m := range a.mutes {
+		if m.deferred {
 			continue
 		}
 		out = append(out, m)
@@ -680,9 +729,9 @@ func (a *e5Audio) start() error {
 	}
 	// The vendor scene may have been applied between prepare and now (the
 	// call going active is what makes the switches usable); re-assert the
-	// mutes, now including the PA Off, so the first frame is already silent
-	// on the device.
-	a.paArmed = true
+	// mutes, now including the deferred output mutes, so the first frame is
+	// already silent on the device.
+	a.sceneReady = true
 	a.setMutesLocked()
 	if err := a.spawnLocked(); err != nil {
 		return err
@@ -811,13 +860,13 @@ func (a *e5Audio) restoreLocked() {
 	// come back so the device can still be used on its own; if the call has
 	// ended the vendor's teardown value (Off) is left in place.
 	paRestore := e5PaOff
-	a.paArmed = false
+	a.sceneReady = false
 	if st, err := readE5VoiceState(); err == nil && st.Active && len(st.Calls) > 0 {
 		if v := a.saved[e5PaProfile]; v != "" {
 			paRestore = v
 		}
 	}
-	for _, m := range e5MuteControls {
+	for _, m := range a.mutes {
 		v, ok := a.saved[m.name]
 		if !ok || v == "" {
 			continue

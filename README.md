@@ -105,6 +105,14 @@ AT 协议，而是直接驱动这些所有者进程，避免第二个读者把�
 simgated -modem e5 -listen 0.0.0.0:8080 -state /etc/simgate -name "Changxing-60" -mdns=false
 ```
 
+LYM-10K（同平台 E5 固件，`profile=lym10k`）也用 `-modem e5`，启动脚本见
+[`deploy/simgated-e5-lym.init`](deploy/simgated-e5-lym.init)（`-name "LYM-10K"`）。
+它没有 `aw87xxx_profile_switch_0` 功放控制：vendor CallAudio 走 codec 的 EAR_HPL/AO 输出，
+所以桥接通话期间本机静音改为关闭 codec 输出混音门（`EAR_HPL Mixer DACHPL Switch`、
+`EAR_AOL Mixer DACAOL Switch`、`AO Mixer AOL/AOR Switch` = off）并同样把
+`VBC ADC2 DG Set` 置 0,0；板上是否带 aw87xxx 由 `amixer contents` 自动识别，两端共用一套代码。
+（LYM-10K 的通话双向 PCM 待插卡真机验证。）
+
 | 能力 | 走什么 | 说明 |
 |---|---|---|
 | 状态 | `mmcli -K -m any` | 注册/运营商/信号/本机号/IMEI/型号 |
