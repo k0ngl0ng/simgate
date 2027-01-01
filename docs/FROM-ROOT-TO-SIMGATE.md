@@ -1,7 +1,7 @@
 # 从零开始：root → 刷 OpenWrt → 部署 SIMGate（家用电脑完整流程）
 
 > 适用：一台**家用 Windows 电脑** + 一台**未 root 的 ZTE 7552N 畅行60**（UMS9620 / Android 13 / A/B 双槽 / UFS）
-> 走完本文：Android 上拿到 root → 内置分区装 OpenWrt 25.12.5（e5root 16 GiB，Android 保留）→ 设备端 `simgated` 0.9.7 →（可选）UFI-TOOLS 2333 → iPhone 装 SIMGate 0.9.14 并配对。
+> 走完本文：Android 上拿到 root → 内置分区装 OpenWrt 25.12.5（e5root 16 GiB，Android 保留）→ 设备端 `simgated` 0.9.7 →（可选）UFI-TOOLS 2333 → iPhone 装 SIMGate 0.9.15 并配对。
 > 基线快照：2027-01-01。相关：[`DEVICE-FLASH-RESTORE.md`](DEVICE-FLASH-RESTORE.md)（升级/重刷后恢复）、[`DEVICE-DEPLOY.md`](DEVICE-DEPLOY.md)（simgated 细节）、[`CHANGXING60-RUNBOOK.md`](CHANGXING60-RUNBOOK.md)（系统/OpenClash/排错）、[`../ios/README.md`](../ios/README.md)（App 说明）。
 
 ## 0. 流程总览
@@ -12,7 +12,7 @@
 | B | 刷 OpenWrt 到内置分区 | `OpenWrt-Installer.py/.exe` + r20261224 安装包 | 热点 `Changxing60-OpenWrt`，`http://192.168.9.1` 可开 |
 | C | 部署 `simgated` 0.9.7 | Go（或预编译二进制）、`install-e5.sh` | `simgated version` → 0.9.7，8080/8443 在听 |
 | D | （可选）UFI-TOOLS 插件 + QCI 补丁 | apk + `patch_ufi_133.py` | `:2333` 页面「QCI：9 ⬇️ 500Mbps ⬆️ 100Mbps」 |
-| E | iPhone 装 App 并配对 | Sideloadly + IPA | 「设置 → 关于」为 0.9.14 / 63，可拨可收短信 |
+| E | iPhone 装 App 并配对 | Sideloadly + IPA | 「设置 → 关于」为 0.9.15 / 65，可拨可收短信 |
 | F | 留底备份 | tar + plink | `/etc/e5/*.tar.gz` 与 PC 副本齐全 |
 
 **时间**：A 约 30–60 分钟（BROM 重试看运气）；B 首次 10–20 分钟（含 Android 重置时更久），重装约 4 分钟；C/D/E 各 5–10 分钟。
@@ -62,8 +62,8 @@ PowerShell 里把 `C:/` 写成 `C:\`、把 `$VAR` 写成 `$env:VAR` 或直接写
 | 内容 | 地址 |
 |---|---|
 | SIMGate 源码仓库（含 `deploy/`、`docs/`、`ios/`） | https://github.com/k0ngl0ng/simgate （`git clone https://github.com/k0ngl0ng/simgate.git`） |
-| iOS 最新 Release 页 | https://github.com/k0ngl0ng/simgate/releases/tag/v0.9.14 |
-| iOS IPA 直链（0.9.14 build 63，1,533,150 B，md5 `15626f7ec406ec64acb96ae30f63b509`） | https://github.com/k0ngl0ng/simgate/releases/download/v0.9.14/SIMGate-0.9.14-build63.ipa |
+| iOS 最新 Release 页 | https://github.com/k0ngl0ng/simgate/releases/tag/v0.9.15 |
+| iOS IPA 直链（0.9.15 build 65，1,594,141 B，md5 `bbda1570eb2ddc644788a59191d6e228`） | https://github.com/k0ngl0ng/simgate/releases/download/v0.9.15/SIMGate-0.9.15-build65.ipa |
 | UFI-TOOLS 1.3.3-r15 apk 直链（3,384,213 B） | https://github.com/k0ngl0ng/simgate/releases/download/vendor-ufi-tools-1.3.3-r15/ufi-tools-1.3.3-r15.apk |
 | 上述 apk 的 Release 页 | https://github.com/k0ngl0ng/simgate/releases/tag/vendor-ufi-tools-1.3.3-r15 |
 | `install-e5.sh` 原始文件 | https://raw.githubusercontent.com/k0ngl0ng/simgate/main/deploy/install-e5.sh |
@@ -94,7 +94,7 @@ PowerShell 里把 `C:/` 写成 `C:\`、把 `$VAR` 写成 `$env:VAR` 或直接写
 | `$SG/bin/simgated-linux-arm64` | 9,765,024 B，md5 `e8f6088baa548509f04f08cc5cab2240` | 设备端 0.9.7 预编译二进制（**不入库**，其他电脑按 §4.2 自编译或从本机拷） |
 | `$SG/deploy/install-e5.sh`、`simgated-e5.init` | — | 设备端安装脚本 / procd 启动脚本 |
 | `$SG/deploy/ufi/patch_ufi_133.py` | — | UFI QCI 补丁（幂等，`--revert` 可还原） |
-| `$SG/SIMGate-unsigned-ipa/SIMGate-0.9.14-build63.ipa` | 1,533,150 B，md5 `15626f7ec406ec64acb96ae30f63b509` | iOS 安装包（已被 `.gitignore` 忽略，Release 同款） |
+| `$SG/SIMGate-unsigned-ipa/SIMGate-0.9.15-build65.ipa` | 1,594,141 B，md5 `bbda1570eb2ddc644788a59191d6e228` | iOS 安装包（已被 `.gitignore` 忽略，Release 同款） |
 | `$WS/backup-changxing60-20261226/` | simgate-backup 3.2 MB + openclash-backup 23.8 MB | 旧机备份（含令牌/私钥/订阅，**新机不要套用**） |
 
 ---
@@ -506,7 +506,7 @@ cd / && tar -czf /etc/e5/ufi-backup.tar.gz \
 
 ### 6.1 装包（Windows + Sideloadly）
 
-1. 下载 IPA：https://github.com/k0ngl0ng/simgate/releases/download/v0.9.14/SIMGate-0.9.14-build63.ipa （或本机 `$SG/SIMGate-unsigned-ipa/SIMGate-0.9.14-build63.ipa`；md5 核对 `15626f7ec406ec64acb96ae30f63b509`）。
+1. 下载 IPA：https://github.com/k0ngl0ng/simgate/releases/download/v0.9.15/SIMGate-0.9.15-build65.ipa （或本机 `$SG/SIMGate-unsigned-ipa/SIMGate-0.9.15-build65.ipa`；md5 核对 `bbda1570eb2ddc644788a59191d6e228`）。
 2. 装 Sideloadly（https://sideloadly.io/）和 Microsoft Store 的 Apple Devices（或 iTunes 驱动）。
 3. 数据线连 iPhone，IPA 拖进 Sideloadly：
    - **Bundle ID 必须保持 `com.simgate.app`**（分享扩展是 `com.simgate.app.share`，改了装不上）；
@@ -544,7 +544,7 @@ cd / && tar -czf /etc/e5/ufi-backup.tar.gz \
 
 | 检查 | 期望 |
 |---|---|
-| App「设置 → 关于」 | 版本 `0.9.14`，构建 `63` |
+| App「设置 → 关于」 | 版本 `0.9.15`，构建 `65` |
 | 拨号页顶部 | 信号格 + 运营商名 + 电量图标/百分比（需设备端 ≥ 0.9.7，充电闪电，≤20% 红） |
 | 拨 `10010` / 打本机号码 | 听回铃音、通话双向有声、静音/免提/键盘 DTMF/挂断正常 |
 | 发一条短信 / 收一条 | 会话正常，去电气泡；双卡设备输入框上方出现「发送卡：卡1/卡2」分段选择（卡在短信会话里选，拨号选卡暂不支持） |
@@ -622,8 +622,8 @@ simgated 单组件回滚：`sh /tmp/install-e5.sh --rollback`（恢复 `/root/si
 | 名称 | URL |
 |---|---|
 | SIMGate 仓库 | https://github.com/k0ngl0ng/simgate |
-| SIMGate Release v0.9.14（iOS 0.9.14 build 63） | https://github.com/k0ngl0ng/simgate/releases/tag/v0.9.14 |
-| IPA 直链 | https://github.com/k0ngl0ng/simgate/releases/download/v0.9.14/SIMGate-0.9.14-build63.ipa |
+| SIMGate Release v0.9.15（iOS 0.9.15 build 65） | https://github.com/k0ngl0ng/simgate/releases/tag/v0.9.15 |
+| IPA 直链 | https://github.com/k0ngl0ng/simgate/releases/download/v0.9.15/SIMGate-0.9.15-build65.ipa |
 | UFI-TOOLS apk 直链 | https://github.com/k0ngl0ng/simgate/releases/download/vendor-ufi-tools-1.3.3-r15/ufi-tools-1.3.3-r15.apk |
 | UFI-TOOLS Release 页 | https://github.com/k0ngl0ng/simgate/releases/tag/vendor-ufi-tools-1.3.3-r15 |
 | `install-e5.sh` | https://raw.githubusercontent.com/k0ngl0ng/simgate/main/deploy/install-e5.sh |
@@ -655,7 +655,7 @@ simgate/                                   SIMGate 仓库（k0ngl0ng/simgate）
   docs/PROTOCOL.md                         设备 HTTP API 协议
   docs/CHANGES-0.9.0.md / CHANGES-2026-12-31.md   变更记录
   ios/                                     SwiftUI 工程 + ios/README.md
-  SIMGate-unsigned-ipa/SIMGate-0.9.14-build63.ipa   1,533,150 B，md5 15626f7ec406ec64acb96ae30f63b509
+  SIMGate-unsigned-ipa/SIMGate-0.9.15-build65.ipa   1,594,141 B，md5 bbda1570eb2ddc644788a59191d6e228
   SIMGate-unsigned-ipa/SIMGate-0.9.12-build57.ipa   上一版（备用）
 
 _cx60new/pkg1224/                          r20261224 完整安装包（408 MB，解压目录，可直接运行）

@@ -294,3 +294,14 @@
 - 影响面：仅文案，无协议/设备端改动；不需要重新配对。
 - 版本：`MARKETING_VERSION` 0.9.13 → **0.9.14**；提交 `3145a09`（rebase 到 `45098af` LYM-10K 提交之上）。
 - 产物：Actions run 63（第 3 次尝试成功，前两次排队 15 分钟未分到 `xcode-27` runner 被取消）→ `SIMGate-unsigned-ipa/SIMGate-0.9.14-build63.ipa`（1,533,150 B，md5 `15626f7ec406ec64acb96ae30f63b509`，Info.plist `0.9.14` / `CFBundleVersion` 63，SDK `iphoneos27.1`）；二进制字符串校验：含「手机先连上设备的热点」，不含 `Changxing60-OpenWrt` 与 `12345678`；Release `v0.9.14` 已发布并上传资产。
+
+## 27. iOS v0.9.15（仅 iOS，2027-01-02）：多设备配对记忆与切换
+
+- 需求：两台设备（畅行60 / LYM-10K）希望各自保留配对，App 内切换，不必每次重新配对。
+- 存储：Keychain 新增 `devices`（`[PairedDevice]` JSON：`id` / `base` / `token` / `ca` / `deviceName` / `alias`）与 `currentDevice`；旧的单设备 `base`/`token`/`ca` 首次启动自动迁移为 `legacy` 设备，沿用原未加后缀的 `simgate.history` / `simgate.ackedSMS` / `simgate.ackedMissed` 键；其余设备按 `simgate.history.<id>` 等分设备保存。`base`/`token`/`ca` 继续镜像当前设备，供「设备后台」WebView 使用。
+- AppModel：`devices` / `currentDeviceID` / `currentDevice` / `hasActiveCall`；`switchDevice(to:)`（teardown → 切换 → 载入该设备历史/未读 → boot）；`removeDevice(_:)`、`renameDevice(_:to:)`（别名）；`pair()` 改为新增设备或按地址更新已有设备的 token；`unpair()` 只解除当前设备，还有设备时自动切到下一台；`teardownActiveSession()` 统一停 SSE/轮询/音频/CallKit/铃声并清空内存态；401（`handleUnauthorized(from:)`）只清理当前设备并回落下一台；`refreshInfo/Status/SMS/SIMInfo` 与事件流均按 `api === client` 校验，切换后旧客户端晚到的响应被丢弃。
+- UI：设置 → 设备顶部新增当前设备行（显示设备名与已配对数量，进入 `DeviceListView`）；新增 `ios/SIMGate/Views/DeviceListView.swift`：列表勾选当前设备、点选切换（转圈）、左滑改名/删除、底部「配对新的设备」弹出 `PairView(onClose:)`；通话中禁止切换/新增/删除当前设备并提示；`PairView` 增加显式 init（`onClose`）与取消按钮，配对成功后自动关闭弹窗；设置页「解除当前设备配对」文案与确认说明更新。
+- 设备名：`refreshInfo()` 成功后把 `/api/v1/info` 的 `name` 写入当前设备 `deviceName`（仅当响应仍属于当前 client）；显示名优先级：别名 → 设备自报名称 → 主机地址。
+- 版本：`MARKETING_VERSION` 0.9.14 → **0.9.15**；提交 `9a30d36`；CI run 65（build 65）。
+- 产物：`SIMGate-unsigned-ipa/SIMGate-0.9.15-build65.ipa`（1,594,141 B，md5 `bbda1570eb2ddc644788a59191d6e228`，Info.plist `0.9.15` / `65`，SDK `iphoneos27.1`）；二进制字符串校验含「已配对设备」「当前设备」「配对新的设备」「解除当前设备配对」「正在通话中，请先挂断再切换设备」；Release `v0.9.15` 已发布并上传 IPA。
+- 不受影响：设备端协议与 simgated 无需改动；同一时间只连接一台设备，来电/短信/后台保活只跟随当前设备。
