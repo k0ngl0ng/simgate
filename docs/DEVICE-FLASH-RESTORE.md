@@ -1,6 +1,7 @@
 # 畅行60 设备服务清单与刷写 / 更新恢复（simgated + UFI-TOOLS）
 
 > 快照：2026-12-31。给「另一台畅行60」部署，或本机固件更新 / 整机重刷之后对照恢复用。
+> **新机从 root、刷 OpenWrt 到部署 SIMGate 的完整步骤见 [`FROM-ROOT-TO-SIMGATE.md`](FROM-ROOT-TO-SIMGATE.md)（含全部路径与链接）**。
 > 相关：[`DEVICE-DEPLOY.md`](DEVICE-DEPLOY.md)（simgated 编译 / 上传 / 安装 / 回滚）、[`CHANGXING60-RUNBOOK.md`](CHANGXING60-RUNBOOK.md)（刷机、OpenClash、网络、防火墙）、[`CHANGES-2026-12-31.md`](CHANGES-2026-12-31.md)（当日变更）、[`../ios/README.md`](../ios/README.md)（iOS App）。
 
 ## 0. 先回答：更新会把服务覆盖掉吗？

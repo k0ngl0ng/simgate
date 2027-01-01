@@ -248,6 +248,8 @@ iPhone 侧：连热点 → 打开 SIMGate → 「设置 → 关于」应为 `0.9
 
 ## 4. 给另一台畅行60从零部署
 
+> 从 root（BROM + Magisk）、刷 OpenWrt、部署 simgated/UFI 到 iPhone 配对的完整逐条命令、全部文件与下载链接见 [`FROM-ROOT-TO-SIMGATE.md`](FROM-ROOT-TO-SIMGATE.md)；本节只是要点索引。
+
 1. **刷 OpenWrt**：用 `OpenWrt-Installer.py`（桌面/手机安装器）选固件 zip 走 `--reinstall-part` / `--part`；槽位由安装器按 `ro.boot.slot_suffix` 动态判定；BROM 解锁、清 userdata 后需重新开 USB 调试并授权 Magisk（详见 `cx60/START-HERE.md`）。
 2. **基础**：确认热点/LAN `192.168.9.1`、SSH root、`wan_cell`/`wan_wifi` 命名；补防火墙 wan 区（§3.4）。
 3. **OpenClash**：按 §3.3 从 `cx60/oc/openclash.ipk` + 自己的订阅（`kitty.yaml` 不入库，需自行导出/导入）部署；补依赖与软链；导入后确认 `enable=1`、`smart_enable=1`。

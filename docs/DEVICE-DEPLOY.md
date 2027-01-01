@@ -2,7 +2,7 @@
 
 > 本文只管**设备端**：装什么、怎么编译上传、怎么在设备上安装/升级/回滚、换一台畅行60 从零怎么部署、固件大版本升级后怎么恢复。
 > 手机 App 侧见 [`../ios/README.md`](../ios/README.md) 与 [`DEPLOY.md`](DEPLOY.md)；畅行60 刷机/OpenClash/DNS 等系统级事项见 [`CHANGXING60-RUNBOOK.md`](CHANGXING60-RUNBOOK.md)。
-> 设备上**全部自装服务**（simgated + UFI-TOOLS 插件 2333）的清单、固件更新/整机重刷的影响与备份恢复、另一台手机从零部署的顺序，见 [`DEVICE-FLASH-RESTORE.md`](DEVICE-FLASH-RESTORE.md)。
+> 设备上**全部自装服务**（simgated + UFI-TOOLS 插件 2333）的清单、固件更新/整机重刷的影响与备份恢复、另一台手机从零部署的顺序，见 [`DEVICE-FLASH-RESTORE.md`](DEVICE-FLASH-RESTORE.md)。**从 root、刷 OpenWrt 到部署 App 的完整新机流程**见 [`FROM-ROOT-TO-SIMGATE.md`](FROM-ROOT-TO-SIMGATE.md)。
 
 ## 0. 设备上到底有哪些 SIMGate 的东西
 
