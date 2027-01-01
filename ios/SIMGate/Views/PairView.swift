@@ -146,10 +146,10 @@ struct PairView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("如何配对")
                 .font(.subheadline.weight(.semibold))
-            tipRow("1", "手机连接设备热点 Changxing60-OpenWrt（密码 12345678）")
-            tipRow("2", "在设备上生成配对码：/usr/bin/simgated pair -ttl 3600；也可以手机浏览器打开 http://192.168.9.1:7681 在终端里执行")
+            tipRow("1", "手机先连上设备的热点（热点名与密码以部署时设置的为准）")
+            tipRow("2", "在设备终端生成配对码：simgated pair -ttl 3600；也可以用手机浏览器打开 http://<设备地址>:7681 在网页终端里执行")
             tipRow("3", "把 6 位配对码填到上面，点「配对并连接」")
-            Text("原生 App 会自动固定设备的本地证书，不需要安装描述文件。如果 HTTPS 连不上，可把地址改成 http://192.168.9.1:8080 再试。")
+            Text("原生 App 会自动固定设备的本地证书，不需要安装描述文件。如果 HTTPS 连不上，可把地址改成 http://<设备地址>:8080 再试。")
                 .font(.caption)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
