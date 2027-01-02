@@ -254,6 +254,9 @@ final class AppModel: ObservableObject {
         CallKitBridge.shared.onMuteChanged = { [weak self] id, muted in
             Task { @MainActor in self?.systemMuteChanged(callID: id, muted: muted) }
         }
+        CallKitBridge.shared.onDTMF = { [weak self] id, digits in
+            Task { @MainActor in self?.systemDTMFAction(callID: id, digits: digits) }
+        }
         // Audio coordination diagnostics + keep-alive guard: the silent
         // keep-alive loop must never reset the shared session to .playback
         // while a call or the ringer owns it (that stops the call engine and
@@ -1217,6 +1220,16 @@ final class AppModel: ObservableObject {
     private func systemMuteChanged(callID: String, muted: Bool) {
         callAudio.note("callkit mute action call=\(callID) muted=\(muted ? 1 : 0)")
         callAudio.setMuted(muted)
+    }
+
+    /// The system CallKit call UI's keypad sent digits. Forward them to the
+    /// device one by one (same path as the in-app keypad); `digits` can hold
+    /// several characters when the user types quickly on the system keypad.
+    private func systemDTMFAction(callID: String, digits: String) {
+        callAudio.note("callkit dtmf action call=\(callID) digits=\(digits)")
+        for ch in digits {
+            sendDTMF(String(ch), callID: callID)
+        }
     }
 
     /// The user ended/declined the call from the system CallKit UI.

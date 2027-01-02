@@ -185,6 +185,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
                 let outs = route.outputs.map { "\($0.portType.rawValue)/\($0.portName)" }.joined(separator: ",")
                 let ins = route.inputs.map { "\($0.portType.rawValue)/\($0.portName)" }.joined(separator: ",")
                 self.note("route change reason=\(raw) out=[\(outs)] in=[\(ins)] streaming=\(self.isStreaming ? 1 : 0) eng=\(self.engine?.isRunning == true ? 1 : 0)")
+                self.syncSpeakerFromRoute(route)
                 self.recoveryTick()
             }
         })
@@ -620,7 +621,14 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             throw AudioStageError(stage: "激活音频会话", underlying: error)
         }
         do {
-            try session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
+            // With CallKit-answered calls the system in-call UI owns the
+            // speaker button (it changes the route itself, no delegate
+            // callback). Only override to .none when we own the session;
+            // otherwise a configure after the user tapped speaker in the
+            // system UI would yank the route back to the earpiece.
+            if speakerOn || !callKitOwned {
+                try session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
+            }
         } catch {
             note("configure override failed: " + Self.describe(error))
         }
@@ -922,6 +930,28 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
         applySpeakerRoute(reason: "toggle")
+    }
+
+    /// Adopt the output route the system CallKit in-call UI chose. Its
+    /// speaker button flips the shared AVAudioSession route (built-in
+    /// speaker <-> receiver) without a CXProviderDelegate callback, so the
+    /// only signal is `routeChangeNotification`. Keep `speakerOn` and the
+    /// downlink speaker gain in step with it; otherwise the next configure /
+    /// engine rebuild would override the route back and the button looks
+    /// dead. Non-built-in outputs (headset / Bluetooth / AirPlay) are left
+    /// alone — those are handled by the system route, not our toggle.
+    @MainActor
+    private func syncSpeakerFromRoute(_ route: AVAudioSessionRouteDescription) {
+        let ports = route.outputs.map { $0.portType }
+        guard !ports.isEmpty,
+              ports.allSatisfy({ $0 == .builtInReceiver || $0 == .builtInSpeaker }) else { return }
+        let actual = ports.contains(.builtInSpeaker)
+        guard actual != speakerOn else { return }
+        speakerOn = actual
+        setSpeakerBoost(actual)
+        speakerRequestGen += 1
+        speakerRepairCount = 0
+        note("speaker synced from system route: \(actual ? 1 : 0) route=[\(Self.routeSummary())]")
     }
 
     /// Apply the wanted earpiece/speaker route through

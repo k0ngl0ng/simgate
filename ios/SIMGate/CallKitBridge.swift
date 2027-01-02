@@ -25,6 +25,9 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     /// The system call UI toggled mute (lock screen / Control Center /
     /// Dynamic Island). The provider owns muting the actual audio stream.
     var onMuteChanged: ((String, Bool) -> Void)?
+    /// The system call UI's keypad sent DTMF digits (CXPlayDTMFCallAction).
+    /// The provider forwards each one to the device over the DTMF API.
+    var onDTMF: ((String, String) -> Void)?
     /// Whether the app currently wants speaker output; re-applied when
     /// CallKit (re)activates the audio session (didActivate resets the route).
     var speakerWanted: (() -> Bool)?
@@ -75,7 +78,7 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         update.supportsHolding = false
         update.supportsGrouping = false
         update.supportsUngrouping = false
-        update.supportsDTMF = false
+        update.supportsDTMF = true
         provider.reportNewIncomingCall(with: uuid, update: update) { [weak self] error in
             guard let self else { return }
             if let error {
@@ -108,7 +111,7 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         update.supportsHolding = false
         update.supportsGrouping = false
         update.supportsUngrouping = false
-        update.supportsDTMF = false
+        update.supportsDTMF = true
         provider.reportCall(with: uuid, updated: update)
     }
 
@@ -297,6 +300,10 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
 
     func provider(_ provider: CXProvider, perform action: CXPlayDTMFCallAction) {
         action.fulfill()
+        let id = callID(for: action.callUUID)
+        let digits = action.digits
+        guard let id, !digits.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in self?.onDTMF?(id, digits) }
     }
 
     func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
