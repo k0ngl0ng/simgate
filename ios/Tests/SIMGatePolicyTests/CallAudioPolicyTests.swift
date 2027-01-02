@@ -214,16 +214,22 @@ final class CallAudioPolicyTests: XCTestCase {
     // MARK: - System call UI backend (LiveCommunicationKit fallback)
 
     func testResolvedBackendHonoursPreferenceAndRestriction() {
-        let r = CallAudioPolicy.resolvedBackend
-        XCTAssertEqual(r(.auto, callKitRestricted: false, supportsLiveCommunicationKit: true), .callKit)
-        XCTAssertEqual(r(.auto, callKitRestricted: true, supportsLiveCommunicationKit: true), .liveCommunicationKit)
+        func r(_ pref: CallAudioPolicy.CallUIPreference,
+               restricted: Bool,
+               supported: Bool) -> CallAudioPolicy.SystemCallBackend {
+            CallAudioPolicy.resolvedBackend(preference: pref,
+                                            callKitRestricted: restricted,
+                                            supportsLiveCommunicationKit: supported)
+        }
+        XCTAssertEqual(r(.auto, restricted: false, supported: true), .callKit)
+        XCTAssertEqual(r(.auto, restricted: true, supported: true), .liveCommunicationKit)
         // Without the framework a restriction cannot switch backends.
-        XCTAssertEqual(r(.auto, callKitRestricted: true, supportsLiveCommunicationKit: false), .callKit)
+        XCTAssertEqual(r(.auto, restricted: true, supported: false), .callKit)
         // A forced CallKit preference is never overridden by the restriction.
-        XCTAssertEqual(r(.callKit, callKitRestricted: true, supportsLiveCommunicationKit: true), .callKit)
-        XCTAssertEqual(r(.liveCommunicationKit, callKitRestricted: false, supportsLiveCommunicationKit: true), .liveCommunicationKit)
+        XCTAssertEqual(r(.callKit, restricted: true, supported: true), .callKit)
+        XCTAssertEqual(r(.liveCommunicationKit, restricted: false, supported: true), .liveCommunicationKit)
         // Forced LCK on a system without it falls back to CallKit.
-        XCTAssertEqual(r(.liveCommunicationKit, callKitRestricted: false, supportsLiveCommunicationKit: false), .callKit)
+        XCTAssertEqual(r(.liveCommunicationKit, restricted: false, supported: false), .callKit)
     }
 
     func testIncomingFailureActionFallsBackToLiveCommunicationKitOnlyWhenPossible() {
