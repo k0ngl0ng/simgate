@@ -210,4 +210,52 @@ final class CallAudioPolicyTests: XCTestCase {
         XCTAssertNotEqual(a, b)
         XCTAssertNotEqual(a, c)
     }
+
+    // MARK: - System call UI backend (LiveCommunicationKit fallback)
+
+    func testResolvedBackendHonoursPreferenceAndRestriction() {
+        let r = CallAudioPolicy.resolvedBackend
+        XCTAssertEqual(r(.auto, callKitRestricted: false, supportsLiveCommunicationKit: true), .callKit)
+        XCTAssertEqual(r(.auto, callKitRestricted: true, supportsLiveCommunicationKit: true), .liveCommunicationKit)
+        // Without the framework a restriction cannot switch backends.
+        XCTAssertEqual(r(.auto, callKitRestricted: true, supportsLiveCommunicationKit: false), .callKit)
+        // A forced CallKit preference is never overridden by the restriction.
+        XCTAssertEqual(r(.callKit, callKitRestricted: true, supportsLiveCommunicationKit: true), .callKit)
+        XCTAssertEqual(r(.liveCommunicationKit, callKitRestricted: false, supportsLiveCommunicationKit: true), .liveCommunicationKit)
+        // Forced LCK on a system without it falls back to CallKit.
+        XCTAssertEqual(r(.liveCommunicationKit, callKitRestricted: false, supportsLiveCommunicationKit: false), .callKit)
+    }
+
+    func testIncomingFailureActionFallsBackToLiveCommunicationKitOnlyWhenPossible() {
+        typealias A = CallAudioPolicy.IncomingFailureAction
+        let a = CallAudioPolicy.incomingFailureAction
+        // unentitled + LCK available: re-report the same call through LCK.
+        XCTAssertEqual(a(.unentitled, preference: .auto, supportsLiveCommunicationKit: true), .fallbackToLiveCommunicationKit)
+        XCTAssertEqual(a(.unentitled, preference: .liveCommunicationKit, supportsLiveCommunicationKit: true), .fallbackToLiveCommunicationKit)
+        // No LCK (or CallKit forced): latch the local fallback for this build.
+        XCTAssertEqual(a(.unentitled, preference: .auto, supportsLiveCommunicationKit: false), .latchUnavailable)
+        XCTAssertEqual(a(.unentitled, preference: .liveCommunicationKit, supportsLiveCommunicationKit: false), .latchUnavailable)
+        XCTAssertEqual(a(.unentitled, preference: .callKit, supportsLiveCommunicationKit: true), .latchUnavailable)
+        // Transient / other failures never fall back and never latch.
+        let transient: [CallAudioPolicy.CallKitIncomingError] = [.duplicateUUID, .filteredByDoNotDisturb, .filteredByBlockList, .other]
+        for kind in transient {
+            XCTAssertEqual(a(kind, preference: .auto, supportsLiveCommunicationKit: true), .giveUp)
+            XCTAssertEqual(a(kind, preference: .auto, supportsLiveCommunicationKit: false), .giveUp)
+            XCTAssertEqual(a(kind, preference: .liveCommunicationKit, supportsLiveCommunicationKit: true), .giveUp)
+        }
+    }
+
+    func testSystemCallUIDefaultIsOnForMainlandOnlyWithLiveCommunicationKit() {
+        XCTAssertTrue(CallAudioPolicy.shouldDefaultSystemCallUI(region: "US", supportsLiveCommunicationKit: false))
+        XCTAssertTrue(CallAudioPolicy.shouldDefaultSystemCallUI(region: "US", supportsLiveCommunicationKit: true))
+        XCTAssertTrue(CallAudioPolicy.shouldDefaultSystemCallUI(region: "CN", supportsLiveCommunicationKit: true))
+        XCTAssertTrue(CallAudioPolicy.shouldDefaultSystemCallUI(region: "cn", supportsLiveCommunicationKit: true))
+        XCTAssertFalse(CallAudioPolicy.shouldDefaultSystemCallUI(region: "CN", supportsLiveCommunicationKit: false))
+    }
+
+    func testBackendLabels() {
+        XCTAssertEqual(CallAudioPolicy.SystemCallBackend.callKit.label, "CallKit")
+        XCTAssertEqual(CallAudioPolicy.SystemCallBackend.liveCommunicationKit.label, "LiveCommunicationKit")
+        XCTAssertEqual(CallAudioPolicy.CallUIPreference.auto.rawValue, "auto")
+    }
 }

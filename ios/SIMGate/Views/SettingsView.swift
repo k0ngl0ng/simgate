@@ -124,6 +124,7 @@ struct SettingsView: View {
 
                 Section {
                     infoRow("静音模式", ringerStateText)
+                    infoRow("系统来电界面", model.callUIBackendLabel)
                     Toggle("后台来电使用系统界面", isOn: Binding(
                         get: { model.useSystemCallUI },
                         set: { model.setSystemCallUI($0) }
@@ -147,7 +148,7 @@ struct SettingsView: View {
                 } header: {
                     Text("来电")
                 } footer: {
-                    Text("开启后，App 在后台或锁屏时通过系统来电界面（CallKit）全屏提醒并使用系统铃声；系统若拒绝或超时未响应，会自动回退为应用内铃声 + 重复通知，不会没有提醒。国行 iPhone 或受系统限制的机型可能不显示系统来电界面：如锁屏来电没有全屏界面，请关闭此项，改用应用内铃声 + 重复通知提醒，点击通知或回到 App 即显示全屏来电页。「静音模式」跟随系统静音开关（含操作按钮 / 控制中心静音）：开启时应用内铃声与后台兜底铃声只振动不响铃，与系统电话一致；检测不可用时按响铃处理。")
+                    Text("开启后，App 在后台或锁屏时通过系统来电界面全屏提醒并使用系统铃声：默认是 CallKit；在 CallKit 被系统拒绝（unentitled，常见于国行 iPhone）时，会自动改用 LiveCommunicationKit（iOS 17.4+，灵动岛 / 锁屏来电横幅）重新上报同一通来电，之后直接使用它；两者都不可用时自动回退为应用内铃声 + 重复通知，不会没有提醒（点「重试系统来电界面」可重新尝试 CallKit）。如锁屏来电没有系统界面，请关闭此项，改用应用内铃声 + 重复通知提醒，点击通知或回到 App 即显示全屏来电页。「静音模式」跟随系统静音开关（含操作按钮 / 控制中心静音）：开启时应用内铃声与后台兜底铃声只振动不响铃，与系统电话一致；检测不可用时按响铃处理。")
                 }
 
                 Section {

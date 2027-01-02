@@ -13,6 +13,7 @@
 		C0A7AC7000000000000000AF /* AudioFrame.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A7AC7000000000000000AE /* AudioFrame.swift */; };
 		A1B2C3D4E5F60718293A4B5C /* CallKitBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5D /* CallKitBridge.swift */; };
 		C0A7AC7000000000000000F2 /* CallAudioPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A7AC7000000000000000F1 /* CallAudioPolicy.swift */; };
+		C0A7AC7000000000000000F4 /* LiveCommKitBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0A7AC7000000000000000F3 /* LiveCommKitBridge.swift */; };
 		7FCA99F642FA2B3B5E5281AC /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = C22586ABB49CABC9DB8DB398 /* Models.swift */; };
 		E86ABE2E96B36E345ECE64B8 /* Ringer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E803A57070A82BCC66C90318 /* Ringer.swift */; };
 		9DB1D183442E885A8A018B93 /* SIMGateApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA1C87B88E9F6E8435E36283 /* SIMGateApp.swift */; };
@@ -64,6 +65,7 @@
 		C0A7AC7000000000000000AE /* AudioFrame.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioFrame.swift; sourceTree = "<group>"; };
 		A1B2C3D4E5F60718293A4B5D /* CallKitBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallKitBridge.swift; sourceTree = "<group>"; };
 		C0A7AC7000000000000000F1 /* CallAudioPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallAudioPolicy.swift; sourceTree = "<group>"; };
+		C0A7AC7000000000000000F3 /* LiveCommKitBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCommKitBridge.swift; sourceTree = "<group>"; };
 		C22586ABB49CABC9DB8DB398 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		E803A57070A82BCC66C90318 /* Ringer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ringer.swift; sourceTree = "<group>"; };
 		AA1C87B88E9F6E8435E36283 /* SIMGateApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SIMGateApp.swift; sourceTree = "<group>"; };
@@ -141,6 +143,7 @@
 				C0A7AC7000000000000000F1 /* CallAudioPolicy.swift */,
 				C0A7AC7000000000000000AE /* AudioFrame.swift */,
 				A1B2C3D4E5F60718293A4B5D /* CallKitBridge.swift */,
+				C0A7AC7000000000000000F3 /* LiveCommKitBridge.swift */,
 				C0A7AC7000000000000000A1 /* ContactsStore.swift */,
 				C22586ABB49CABC9DB8DB398 /* Models.swift */,
 				E803A57070A82BCC66C90318 /* Ringer.swift */,
@@ -276,6 +279,7 @@
 				C0A7AC7000000000000000F2 /* CallAudioPolicy.swift in Sources */,
 				C0A7AC7000000000000000AF /* AudioFrame.swift in Sources */,
 				A1B2C3D4E5F60718293A4B5C /* CallKitBridge.swift in Sources */,
+				C0A7AC7000000000000000F4 /* LiveCommKitBridge.swift in Sources */,
 				7FCA99F642FA2B3B5E5281AC /* Models.swift in Sources */,
 				E86ABE2E96B36E345ECE64B8 /* Ringer.swift in Sources */,
 				9DB1D183442E885A8A018B93 /* SIMGateApp.swift in Sources */,
@@ -385,7 +389,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.9.18;
+				MARKETING_VERSION = 0.9.19;
 				PRODUCT_BUNDLE_IDENTIFIER = com.simgate.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -413,7 +417,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.9.18;
+				MARKETING_VERSION = 0.9.19;
 				PRODUCT_BUNDLE_IDENTIFIER = com.simgate.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -439,7 +443,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.18;
+				MARKETING_VERSION = 0.9.19;
 				PRODUCT_BUNDLE_IDENTIFIER = com.simgate.app.share;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -466,7 +470,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 0.9.18;
+				MARKETING_VERSION = 0.9.19;
 				PRODUCT_BUNDLE_IDENTIFIER = com.simgate.app.share;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;

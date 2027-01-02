@@ -226,4 +226,83 @@ enum CallAudioPolicy {
     static func callKitUnavailableStamp(version: String, build: String) -> String {
         "\(version)(\(build))"
     }
+
+    // MARK: - System incoming-call UI backend (CallKit / LiveCommunicationKit)
+
+    /// Which framework presents the system incoming-call UI. `auto` picks
+    /// CallKit until the device refuses it with `unentitled`, then sticks to
+    /// LiveCommunicationKit (iOS 17.4+, the framework Apple provides for
+    /// iPhones sold in mainland China where CallKit VoIP reporting is
+    /// restricted).
+    enum CallUIPreference: String, Equatable {
+        case auto
+        case callKit
+        case liveCommunicationKit
+    }
+
+    enum SystemCallBackend: String, Equatable {
+        case callKit
+        case liveCommunicationKit
+
+        var label: String {
+            switch self {
+            case .callKit: return "CallKit"
+            case .liveCommunicationKit: return "LiveCommunicationKit"
+            }
+        }
+    }
+
+    /// What the next incoming report should use.
+    /// - `callKitRestricted`: a previous CallKit report was refused with
+    ///   `unentitled` and LiveCommunicationKit accepted the same call.
+    /// - `supportsLiveCommunicationKit`: runtime availability of the
+    ///   framework (iOS 17.4+ and compiled with the LiveCommunicationKit SDK).
+    static func resolvedBackend(preference: CallUIPreference,
+                                callKitRestricted: Bool,
+                                supportsLiveCommunicationKit: Bool) -> SystemCallBackend {
+        switch preference {
+        case .callKit:
+            return .callKit
+        case .liveCommunicationKit:
+            return supportsLiveCommunicationKit ? .liveCommunicationKit : .callKit
+        case .auto:
+            if callKitRestricted && supportsLiveCommunicationKit { return .liveCommunicationKit }
+            return .callKit
+        }
+    }
+
+    /// What to do after `reportNewIncomingCall` failed.
+    enum IncomingFailureAction: Equatable {
+        /// CallKit refused with `unentitled`: re-report the same call through
+        /// LiveCommunicationKit and remember the restriction if it accepts.
+        case fallbackToLiveCommunicationKit
+        /// No system fallback left: latch "system incoming UI unavailable"
+        /// for this build and use the in-app ringer + notifications.
+        case latchUnavailable
+        /// Transient failure (DND, blocklist, unknown): try CallKit again next time.
+        case giveUp
+    }
+
+    /// Only `unentitled` falls back or latches. A duplicated UUID is handled
+    /// by the bridge as accepted; other errors are transient.
+    static func incomingFailureAction(kind: CallKitIncomingError,
+                                      preference: CallUIPreference,
+                                      supportsLiveCommunicationKit: Bool) -> IncomingFailureAction {
+        guard kind == .unentitled else { return .giveUp }
+        switch preference {
+        case .callKit:
+            return .latchUnavailable
+        case .auto, .liveCommunicationKit:
+            return supportsLiveCommunicationKit ? .fallbackToLiveCommunicationKit : .latchUnavailable
+        }
+    }
+
+    /// Default for "后台来电使用系统界面" before the user has chosen:
+    /// outside mainland China always on; in mainland China (CH/A) only when
+    /// LiveCommunicationKit is available as the call-screen backend, because
+    /// CallKit VoIP reporting is restricted there.
+    static func shouldDefaultSystemCallUI(region: String,
+                                          supportsLiveCommunicationKit: Bool) -> Bool {
+        region.uppercased() != "CN" || supportsLiveCommunicationKit
+    }
 }

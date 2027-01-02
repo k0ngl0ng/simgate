@@ -23,6 +23,7 @@ let package = Package(
                 "AudioFrame.swift",
                 "CallAudio.swift",
                 "CallKitBridge.swift",
+                "LiveCommKitBridge.swift",
                 "ContactsStore.swift",
                 "Models.swift",
                 "Ringer.swift",

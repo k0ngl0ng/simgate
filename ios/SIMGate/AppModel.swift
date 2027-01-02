@@ -226,11 +226,15 @@ final class AppModel: ObservableObject {
         if UserDefaults.standard.object(forKey: "simgate.callkit") != nil {
             useSystemCallUI = UserDefaults.standard.bool(forKey: "simgate.callkit")
         } else {
-            // Mainland-China region iPhones restrict CallKit VoIP reporting
-            // (it can be accepted yet never show the system incoming UI), so
-            // default those to the app's own ringtone/notification fallback.
+            // Mainland-China region iPhones restrict CallKit VoIP reporting.
+            // On iOS 17.4+ LiveCommunicationKit is the sanctioned system call
+            // UI there (CallKitBridge falls back to it automatically), so the
+            // system UI can stay on by default; without it keep the old
+            // app-ringer default for CN.
             let region = Locale.current.region?.identifier ?? ""
-            useSystemCallUI = region != "CN"
+            useSystemCallUI = CallAudioPolicy.shouldDefaultSystemCallUI(
+                region: region,
+                supportsLiveCommunicationKit: CallKitBridge.supportsLiveCommunicationKit)
         }
 
         if let cur = currentDevice {
@@ -265,7 +269,11 @@ final class AppModel: ObservableObject {
                 self?.callAudio.note("callkit stale action ignored: \(name) uuid unknown")
             }
         }
+        CallKitBridge.shared.onNote = { [weak self] text in
+            Task { @MainActor in self?.callAudio.note(text) }
+        }
         callKitUnavailable = CallKitBridge.shared.unavailableReason != nil
+        callAudio.note("system call ui backend=\(CallKitBridge.shared.activeBackendLabel) lckSupported=\(CallKitBridge.supportsLiveCommunicationKit ? 1 : 0) region=\(Locale.current.region?.identifier ?? "?")")
         // Audio coordination diagnostics + keep-alive guard: the silent
         // keep-alive loop must never reset the shared session to .playback
         // while a call or the ringer owns it (that stops the call engine and
@@ -1192,6 +1200,7 @@ final class AppModel: ObservableObject {
     private func systemIncomingAccepted(_ callID: String) {
         clearCallKitPending(callID)
         callKitError = nil
+        callAudio.note("system incoming accepted call=\(callID) backend=\(CallKitBridge.shared.backend(callID: callID)?.label ?? CallKitBridge.shared.activeBackendLabel)")
         guard ringingCallID == callID else {
             // The call ended (or changed) while the report was in flight.
             CallKitBridge.shared.endCall(callID: callID, reason: .remoteEnded)
@@ -1212,7 +1221,8 @@ final class AppModel: ObservableObject {
         clearCallKitPending(callID)
         callKitUnavailable = CallKitBridge.shared.unavailableReason != nil
         if let message, !message.isEmpty { callKitError = message }
-        if callKitUnavailable { callAudio.note("callkit report failed (unentitled); latched off for this build") }
+        if callKitUnavailable { callAudio.note("system call ui unavailable (callkit + live communication kit failed / unsupported); latched off for this build") }
+        else { callAudio.note("system incoming report failed call=\(callID): \(message ?? "?")") }
         guard ringingCallID == callID else { return }
         guard let c = calls.first(where: { $0.id == callID && $0.state == "ringing" && $0.dir == "in" })
                 ?? callInfoMap[callID] else { return }
@@ -1973,8 +1983,12 @@ final class AppModel: ObservableObject {
         CallKitBridge.shared.resetUnavailable()
         callKitUnavailable = false
         callKitError = nil
-        callAudio.note("callkit unavailable latch cleared by user retry")
+        callAudio.note("system call ui latch cleared by user retry; backend=\(CallKitBridge.shared.activeBackendLabel)")
     }
+
+    /// "CallKit" / "LiveCommunicationKit" for the next background incoming
+    /// call (shown in Settings → 来电).
+    var callUIBackendLabel: String { CallKitBridge.shared.activeBackendLabel }
 
     /// A 401 from the active device: forget only that device (its token is
     /// stale) and fall back to the next remembered one, if any. Responses from
