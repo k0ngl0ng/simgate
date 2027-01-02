@@ -162,7 +162,7 @@ start_and_check
 
 if [ "$DO_BACKUP" = 1 ]; then
 	[ -d /etc/e5 ] || die "没有 /etc/e5，无法备份"
-	tar -czf /etc/e5/simgate-backup.tar.gz -C / \
+	tar -czf /etc/e5/simgate-backup.tar.gz --exclude=etc/simgate/update -C / \
 		etc/config etc/simgate etc/sysupgrade.conf \
 		etc/init.d/simgated etc/rc.d/S95simgated etc/rc.d/K10simgated usr/bin/simgated \
 		|| die "刷新 /etc/e5/simgate-backup.tar.gz 失败"

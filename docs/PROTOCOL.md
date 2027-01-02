@@ -71,12 +71,12 @@ Authorization: Bearer <token>
 ### GET /api/v1/info（无鉴权）
 
 ```json
-{"product":"SIMGate","version":"0.9.1","device_id":"bd17e4b9","name":"F50","backend":"at","paired":true,
+{"product":"SIMGate","version":"0.9.9","device_id":"bd17e4b9","name":"F50","backend":"at","paired":true,
  "audio":true,"https":"8443",
- "features":{"hold":true,"sms_delete":true,"region":true,"audio_enc":true,"idempotency":true,"battery":true,"sms_card":true}}
+ "features":{"hold":true,"sms_delete":true,"region":true,"audio_enc":true,"idempotency":true,"battery":true,"sms_card":true,"pair_code":true,"system_update":true}}
 ```
 
-`features` 告知客户端可选能力：`hold`（通话保持/恢复）、`sms_delete`（删除模块侧短信）、`region`（离线归属地查询）、`audio_enc`（语音音频 v2 端到端加密帧，见 §4）、`idempotency`（`POST /sms` 与 `POST /call/dial` 支持 `request_id` 幂等，见下）、`battery`（`/status` 带 `battery`，并有 `/api/v1/battery`）、`sms_card`（`POST /api/v1/sms` 支持 `card` 指定卡一/卡二，v0.9.7+，E5 后端）、`pair_code`（`POST /api/v1/pair/code` 后台生成配对码，v0.9.8+）。
+`features` 告知客户端可选能力：`hold`（通话保持/恢复）、`sms_delete`（删除模块侧短信）、`region`（离线归属地查询）、`audio_enc`（语音音频 v2 端到端加密帧，见 §4）、`idempotency`（`POST /sms` 与 `POST /call/dial` 支持 `request_id` 幂等，见下）、`battery`（`/status` 带 `battery`，并有 `/api/v1/battery`）、`sms_card`（`POST /api/v1/sms` 支持 `card` 指定卡一/卡二，v0.9.7+，E5 后端）、`pair_code`（`POST /api/v1/pair/code` 后台生成配对码，v0.9.8+）、`system_update`（`POST /api/v1/system/update` 签名自更新，v0.9.9+，仅在设备启用更新器时为 `true`）。
 
 ### GET /api/v1/status
 
@@ -183,6 +183,51 @@ HTTP 504 {"error":"拨号结果未确认，请先查看通话状态，不要重�
 
 - `GET /api/v1/clients` → `{"clients":[{"id","name","created_at"}]}`
 - `DELETE /api/v1/clients/{id}` → `{"ok":true}`，该客户端的 token 立即失效
+
+### 签名自更新（v0.9.9+）
+
+```
+POST /api/v1/system/update
+Authorization: Bearer <token>
+Content-Type: application/octet-stream
+
+<SGUP1 更新包二进制>
+→ 200 {"ok":true,"status":"restarting","version":"0.9.9","prev_version":"0.9.8","size":9830560,"sha256":"<hex>"}
+```
+
+请求体是单个 `SGUP1` 容器（不套 JSON/base64）：
+
+```
+偏移 0   6 字节    魔数 "SGUP1\n"
+偏移 6   4 字节    清单 JSON 长度 N（大端 uint32，1..65536）
+偏移 10  N 字节    清单 JSON（UTF-8，未知字段一律拒绝）
+之后               二进制主体（长度必须等于清单 size，≤ 32 MiB）
+```
+
+清单字段：
+
+```json
+{"format":1,"key_id":"simgate-2027","version":"0.9.9","os":"linux","arch":"arm64",
+ "size":9830560,"sha256":"<64 位小写 hex>","created_at":"2027-01-02T12:39:19Z","signature":"<base64>"}
+```
+
+签名：`signature` 是对以下 UTF-8 文本的 Ed25519 签名（公钥按 `key_id` 内嵌在设备端）：
+
+```
+simgate-update-v1\n<format>\n<key_id>\n<version>\n<os>\n<arch>\n<size>\n<sha256>\n<created_at>\n
+```
+
+设备校验顺序与拒绝条件（任何一项失败均返回 `400 {"error":"..."}`，设备文件不做任何修改）：
+
+1. 容器魔数 / 清单长度 / 清单 JSON 结构（`format` 必须为 1，未知字段拒绝）；
+2. 字段格式：`key_id`（`[A-Za-z0-9._-]{1,32}`）、`version`（`X.Y.Z` 可带 `-rc1` 等后缀）、`sha256`（64 位小写 hex）、`created_at`（RFC3339）；
+3. `key_id` 必须在设备内嵌公钥表中，`signature` 必须通过 Ed25519 验签；
+4. `os`/`arch` 必须等于设备（`linux`/`arm64`）；`size` 等于实际二进制长度；SHA-256 等于实际摘要；
+5. `version` 不能等于当前运行版本（`409`）；另有更新正在进行时返回 `409`；
+6. 设备有活动通话时拒绝（`409`，先挂断再更新）；
+7. 新二进制写入目标同目录暂存并执行 `<暂存文件> version` 自检，输出版本必须等于清单 `version`，否则拒绝（`ErrStagedVerify`）。
+
+通过后设备原子替换 `/usr/bin/simgated`、写入待确认标记并返回上述 200，约 0.5 秒后进程退出（由 procd 重新拉起新版本）。新版本启动后需在 20 秒内让 `/api/v1/info` 回报其版本才清除待确认标记；若启动失败/健康检查超时，每次启动计数，连续 3 次试用仍失败则自动用上一版本覆盖回滚（第 4 次启动执行回滚）。`simgated` 用 `-self-update=false` 可禁用该接口，`-update-target` 可改替换目标路径（默认 `/usr/bin/simgated`）。
 
 ### 诊断
 

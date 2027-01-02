@@ -105,7 +105,7 @@ sh /tmp/install-e5.sh /tmp/simgated.new --backup
    - `e5-notify.sms.sound=0`、`vibrate=1`
 7. `/etc/sysupgrade.conf` 补 5 行保留清单（`/etc/simgate/`、`/etc/init.d/simgated`、`/etc/rc.d/S95simgated`、`/etc/rc.d/K10simgated`、`/usr/bin/simgated`）。
 8. `enable` + `start`，轮询 `http://127.0.0.1:8080/api/v1/info` 最多 12 秒，打印 md5、pid、info；12 秒无响应则打印 `logread -e simgated | tail -20` 并报错。
-9. `--backup`：刷新 `/etc/e5/simgate-backup.tar.gz`（`tar -C /` 打包 `etc/config`、`etc/simgate`、`etc/sysupgrade.conf`、`etc/init.d/simgated`、`etc/rc.d/S95simgated`、`etc/rc.d/K10simgated`、`usr/bin/simgated`）。
+9. `--backup`：刷新 `/etc/e5/simgate-backup.tar.gz`（`tar -C /` 打包 `etc/config`、`etc/simgate`、`etc/sysupgrade.conf`、`etc/init.d/simgated`、`etc/rc.d/S95simgated`、`etc/rc.d/K10simgated`、`usr/bin/simgated`；`--exclude=etc/simgate/update` 排除自更新的备份二进制与待确认标记）。
 
 **不会动** `/etc/simgate`（配对状态、本地 CA）——升级后 iPhone 不用重新信任/配对。
 
@@ -139,6 +139,42 @@ sh /tmp/install-e5.sh --rollback
 | `--rollback` | 回滚到最近一份 `/root/simgated.prev-*` |
 
 脚本对接口要求：设备 busybox 的 `sleep` 只接受整数秒（脚本里没有小数 sleep）；用到了 `pidof`、`uci`、`wget`、`md5sum`、`tar`、`logread`（畅行60 固件都有）。
+
+### 签名自更新（v0.9.9+，免 SSH）
+
+v0.9.9 起 `simgated` 支持 `POST /api/v1/system/update`：上传单个签名包 `.sgup`，设备离线校验 Ed25519 签名、平台、大小与 SHA-256 后原子替换 `/usr/bin/simgated` 并重启；启动后 20 秒内 `/api/v1/info` 正常回报新版本才提交，否则计数重试，3 次试用都失败则第 4 次启动自动用 `/etc/simgate/update/prev` 覆盖回滚。通话中拒绝更新（409）；固件升级（安装器 `--update`）不影响该功能，`/etc/simgate/update/` 不随 `--backup` 打包。
+
+**签名（在操作机，仓库根）**
+
+```sh
+GO="$GOROOT/bin/go"
+# 仅首次：生成签名密钥（私钥只保存在操作机工作区 .workbuddy/keys/simgate-update.key，勿入仓库/勿放设备）
+"$GO" run ./cmd/simgate-release keygen -out ../.workbuddy/keys/simgate-update.key
+# 把输出的公钥 hex 填进 internal/selfupdate/keys.go 的 ProductionKeys（key_id 默认 simgate-2027）
+
+# 每次发版：编译 → 签名 → 本地校验（sign 内部也会用内嵌公钥自检）
+"$GO" run ./cmd/simgate-release sign \
+  -key ../.workbuddy/keys/simgate-update.key \
+  -version 0.9.9 -os linux -arch arm64 \
+  -in bin/simgated-linux-arm64 \
+  -out dist/simgated-0.9.9-linux-arm64.sgup
+"$GO" run ./cmd/simgate-release verify -in dist/simgated-0.9.9-linux-arm64.sgup
+```
+
+**推送（设备已在 v0.9.9+）**
+
+- 8443 后台「设备 → 系统更新」选择 `.sgup` 后点「上传并更新」；或
+- 命令行：
+
+```sh
+curl --noproxy '*' -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @dist/simgated-0.9.9-linux-arm64.sgup \
+  http://192.168.9.1:8080/api/v1/system/update
+# → {"ok":true,"status":"restarting","version":"0.9.9","prev_version":"0.9.8",...}
+```
+
+约 0.5 秒后进程退出，procd 5 秒后拉起新二进制；约 25 秒内 `simgated version` / `/api/v1/info` 应显示新版本且 `/etc/simgate/update/pending.json` 消失（已提交）。状态文件：`/etc/simgate/update/prev`（上一版二进制）、`pending.json`（试用标记，含 attempts）；`logread -e simgated | grep 自更新` 可看试用/提交/回滚日志。仅首次从旧版本（≤0.9.8）升到 0.9.9 仍需按 §2/§3 用 SSH 安装，之后即可用自更新。协议细节见 `docs/PROTOCOL.md`「签名自更新」。
 
 ## 4. 换一台新手机从零部署
 
@@ -194,13 +230,16 @@ sh /tmp/install-e5.sh /tmp/simgated.new --backup
 
 ```sh
 # 版本与进程（应只有一个 simgated）
-/usr/bin/simgated version                 # 期望: simgated 0.9.8
+/usr/bin/simgated version                 # 期望: simgated 0.9.9
 pidof simgated
 md5sum /usr/bin/simgated                   # 与上传时打印的 md5 一致
 
 # API 自检
 wget -qO- "http://127.0.0.1:8080/api/v1/info?nc=$RANDOM"
-# 期望: {"audio":true,"backend":"e5","features":{…,"audio_enc":true,"idempotency":true,"battery":true,"sms_card":true,"pair_code":true},"https":"8443","name":"…","paired":…,"version":"0.9.8"}
+# 期望: {"audio":true,"backend":"e5","features":{…,"audio_enc":true,"idempotency":true,"battery":true,"sms_card":true,"pair_code":true,"system_update":true},"https":"8443","name":"…","paired":…,"version":"0.9.9"}
+# 0.9.9 新增：
+#   POST /api/v1/system/update（需 token，原始 body 为 SGUP1 签名包）→ {"ok":true,"status":"restarting","version":…,"prev_version":…}
+#   校验 Ed25519 签名/SHA-256/平台/版本并自检，原子替换后重启；健康检查失败自动回滚；通话中 409
 # 0.9.8 新增：
 #   POST /api/v1/pair/code（需 token，body 可带 {"ttl_seconds":300}，范围 60–3600，默认 600）
 #                    → {"code":"6位数字","expires_at":unix,"expires_in":秒}；与命令行 simgated pair 等效，8443 后台「生成配对码」按钮调用它

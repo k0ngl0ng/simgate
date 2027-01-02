@@ -29,6 +29,7 @@ import (
 	"simgate/internal/audioframe"
 	"simgate/internal/modem"
 	"simgate/internal/region"
+	"simgate/internal/selfupdate"
 	"simgate/internal/webui"
 )
 
@@ -107,6 +108,9 @@ type Server struct {
 	// push delivers Web Push notifications (incoming calls) to subscribed
 	// browser / home-screen web app clients. State in <StateDir>/webpush/.
 	push *pushStore
+
+	// updater handles signed self-updates (nil = endpoint disabled).
+	updater *selfupdate.Updater
 
 	audioStatMu sync.Mutex
 	audioStats  map[string]*AudioStat
@@ -319,6 +323,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/audio/in", s.auth(s.handleAudioIn))
 	s.mux.HandleFunc("GET /api/v1/clients", s.auth(s.handleClients))
 	s.mux.HandleFunc("POST /api/v1/pair/code", s.auth(s.handlePairCode))
+	s.mux.HandleFunc("POST /api/v1/system/update", s.auth(s.handleSystemUpdate))
 	s.mux.HandleFunc("DELETE /api/v1/clients/{id}", s.auth(s.handleClientDelete))
 	s.mux.HandleFunc("GET /api/v1/diag", s.auth(s.handleDiag))
 	s.mux.HandleFunc("GET /api/v1/push/key", s.auth(s.handlePushKey))
@@ -633,14 +638,15 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 		"audio":     s.audioAvailable(),
 		"https":     s.httpsPort(),
 		"features": map[string]bool{
-			"hold":        true,
-			"sms_delete":  true,
-			"region":      true,
-			"audio_enc":   true,
-			"idempotency": true,
-			"battery":     true,
-			"sms_card":    s.smsCardSupported(),
-			"pair_code":   true,
+			"hold":          true,
+			"sms_delete":    true,
+			"region":        true,
+			"audio_enc":     true,
+			"idempotency":   true,
+			"battery":       true,
+			"sms_card":      s.smsCardSupported(),
+			"pair_code":     true,
+			"system_update": s.updater != nil,
 		},
 	})
 }

@@ -343,3 +343,20 @@
 - 限制：全新设备没有任何已配对客户端时，首次配对仍需命令行 `simgated pair`。
 - 仅设备端 + 内嵌 PWA；iOS App 与协议其余部分不变，无需重新配对（现有 token 继续有效，刷新 8443 页面即可看到按钮）。
 
+
+## 32. 设备端 v0.9.9（2027-01-02）：Ed25519 签名自更新
+
+- 目标：设备不再只能靠 SSH 传二进制升级；后台页面/接口上传签名包即可自更新，且失败自动回滚、通话中不更新、配置与配对不受影响。
+- 新包 `internal/selfupdate/`：
+  - `format.go`：单文件 `SGUP1\n` 容器（4 字节大端清单长度 + 清单 JSON + 二进制）；清单含 `format/key_id/version/os/arch/size/sha256/created_at/signature`，未知字段拒绝；签名载荷 `simgate-update-v1\n<format>\n<key_id>\n<version>\n<os>\n<arch>\n<size>\n<sha256>\n<created_at>\n`；`Verify` 依次校验格式/字段格式/内嵌公钥/Ed25519 签名/平台/大小/SHA-256，任一步失败都返回带类别错误且不写文件。
+  - `keys.go`：内嵌 `ProductionKeys{"simgate-2027": <32 字节 hex 公钥>}`；私钥只保存在操作机工作区 `.workbuddy/keys/simgate-update.key`（不入仓库、不放设备）。
+  - `updater.go`：`Apply`（签名校验 → 同目录暂存 `.simgated.new-*`（0755）→ 执行暂存二进制 `version` 自检 → 备份当前二进制到 `<update>/prev` 并记 SHA-256 → 写 `pending.json`（attempts=0）→ 原子 `rename` 覆盖 `/usr/bin/simgated`）；`OnStartup`（无标记/版本不符清标记；同版本则 attempts+1，≤3 次返回试用，第 4 次启动用 `prev` 校验哈希后原子回滚并清标记）；`Commit`（健康检查通过后删标记）；`WaitHealthy` 轮询探针；`ScheduleRestart`；每次写文件 fsync + 目录 sync（尽力而为）。
+- 服务端（`internal/server/update.go` + `server.go`）：新增 `POST /api/v1/system/update`（`s.auth`，原始 body 为 `.sgup`，上限 `MaxPackageSize`≈32 MiB）；`s.modem.ActiveCalls` 有活动通话或查询失败返回 `409`/`502`；校验失败 `400`（`ErrBusy`/`ErrSameVersion` → `409`）；成功后返回 `{ok,status:"restarting",version,prev_version,size,sha256}` 并 flush，500 ms 后 `Restart`；`/api/v1/info` features 新增 `system_update`（仅在启用更新器时为 true）；`SetUpdater(nil)` 时接口 `404`。
+- `cmd/simgated/main.go`：`version` 改为 `var`（0.9.8 → **0.9.9**，支持 `-ldflags -X main.version=…` 打测试版）；新增 `-self-update`（默认 true，`-self-update=false` 禁用）与 `-update-target`（默认 `/usr/bin/simgated`）；启动时 `OnStartup`：`StartupRolledBack` 直接退出码 3 等 procd 拉起旧版；`StartupTentative` 启动 goroutine 用 20 s 内 `http://127.0.0.1:8080/api/v1/info` 版本检查决定 `Commit` 或退出码 3（每次失败退出即再计一次尝试，最终回滚）；`Restart` 为 `os.Exit(0)` 由 procd（respawn 5 s）拉起新版本。
+- 签名工具 `cmd/simgate-release`：`keygen -out <file>`（32 字节 seed hex，0600，输出公钥 hex）；`sign -key -version -os -arch -in -out`（构造清单、签名、打包，并用内嵌公钥自检）；`verify -in`。
+- 后台页面（`internal/webui/static/`）：设备页新增「系统更新」卡片，选择 `.sgup` 后 `POST api/v1/system/update`（ArrayBuffer body）显示「已接受 0.9.9（0.9.8 → 0.9.9），设备重启中…」。
+- 部署脚本（`deploy/install-e5.sh`）：`--backup` 打包增加 `--exclude=etc/simgate/update`，避免把 `prev`（约 9.8 MB）与待确认标记纳入备份包。
+- 测试：新增 `internal/selfupdate/selfupdate_test.go`（签名/解析/各类篡改与未知字段、篡改二进制 `ErrHashMismatch`、改清单字段 `ErrBadSignature`、未知 key、错平台、清单大小不符、未知格式、封包应用与暂存残留清理、同版本/错 arch/错 key 拒绝、暂存自检失败不替换、试用→提交、崩溃循环 3 次后第 4 次回滚且旧版可启动、回滚备份哈希不符拒绝覆盖、无备份安全失败、陈旧/损坏标记不阻塞启动、WaitHealthy、并发忙）与 `internal/server/update_test.go`（未鉴权 401、无更新器 404、features 开关、坏包 400、通话中 409、同版本 409、合法包 200 + 替换 + pending + 异步重启、设备端对账提交）；`go vet ./...`、`go test ./...` 全部通过。
+- 产物：`bin/simgated-linux-arm64` 9,830,560 B，md5 `fbe5f3edb269ce641cdba717a75e9294`；签名包 `dist/simgated-0.9.9-linux-arm64.sgup` 9,830,882 B（sha256 `e160c182de5ffec3e505e4222b3497b8ae7aab3c2a6186a14364aef0542edf92`，key_id `simgate-2027`，`verify` 通过）。
+- 待上机验证：三台设备（两台畅行60 + LYM-10K）当时未在线，尚未安装 0.9.9；计划先 SSH 安装 0.9.9 一次（或 0.9.9-rc1 测试版）再用后台/接口推送正式 0.9.9 签名包，确认 `version` 变更、`/etc/simgate/update/pending.json` 自动清除、通话中 409、断网/坏包不影响设备。
+- 兼容性：仅设备端 + 内嵌 PWA；iOS App 与现有配对/token 不变；`/etc/config`、`/etc/init.d/simgated` 不被自更新改动。

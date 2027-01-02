@@ -8,3 +8,4 @@ simgate-state/
 .DS_Store
 *.ipa
 SIMGate-unsigned-ipa/
+dist/

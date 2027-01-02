@@ -459,6 +459,27 @@ async function generatePairCode() {
   }
 }
 
+async function uploadUpdate() {
+  const input = $('update-file');
+  const out = $('update-out');
+  if (!input || !out) return;
+  const f = input.files && input.files[0];
+  if (!f) { toast('先选择 .sgup 更新包'); return; }
+  out.textContent = '上传中…';
+  try {
+    const buf = await f.arrayBuffer();
+    const r = await api('api/v1/system/update', {
+      method: 'POST', body: buf, headers: { 'Content-Type': 'application/octet-stream' },
+    });
+    const prev = (r && r.prev_version) ? ('（' + r.prev_version + ' → ' + r.version + '）') : '';
+    out.textContent = '已接受 ' + ((r && r.version) || '') + prev + '，设备重启中…';
+    toast('更新包校验通过，设备正在重启', 4000);
+  } catch (e) {
+    out.textContent = '';
+    toast('更新失败：' + ((e && e.message) || e), 5000);
+  }
+}
+
 /* ---------------------------------------------------------------- actions */
 async function doPair() {
   const code = $('pair-code').value.replace(/\D/g, '');
@@ -1082,6 +1103,7 @@ function bindUI() {
   $('push-disable').onclick = disablePush;
   $('push-test').onclick = testPush;
   $('gen-pair-code').onclick = generatePairCode;
+  if ($('update-send')) $('update-send').onclick = uploadUpdate;
   $('pair-btn').onclick = doPair;
   $('pair-code').addEventListener('input', () => {
     const el = $('pair-code');

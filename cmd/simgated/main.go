@@ -4,10 +4,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -21,10 +24,11 @@ import (
 
 	"simgate/internal/modem"
 	"simgate/internal/relay"
+	"simgate/internal/selfupdate"
 	"simgate/internal/server"
 )
 
-const version = "0.9.8" // device-side version; the iOS app is versioned separately (ios/SIMGate.xcodeproj)
+var version = "0.9.9" // device-side version; the iOS app is versioned separately (ios/SIMGate.xcodeproj)
 
 func defaultPairFile() string {
 	return filepath.Join(os.TempDir(), "simgate-pair.json")
@@ -85,6 +89,8 @@ func runDaemon(args []string) int {
 	relaySecret := fs.String("relay-secret", "", "shared secret for the relay")
 	relayFP := fs.String("relay-fp", "", "relay control certificate SHA-256 fingerprint (hex) enabling TLS on the tunnel")
 	useMDNS := fs.Bool("mdns", true, "announce _simgate._tcp via mDNS/Bonjour")
+	updateTarget := fs.String("update-target", "/usr/bin/simgated", "binary path replaced by signed self-updates")
+	selfUpdate := fs.Bool("self-update", true, "enable signed self-update via POST /api/v1/system/update")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -93,6 +99,30 @@ func runDaemon(args []string) int {
 			*stateDir = "/etc/simgate"
 		} else {
 			*stateDir = "./simgate-state"
+		}
+	}
+
+	// Signed self-update: an update that was rolled out by a previous
+	// process is on trial until this binary has answered /api/v1/info for
+	// HealthDelay seconds. A binary that keeps failing to come up is
+	// replaced by the previous one before we even open the modem.
+	upd := selfupdate.New(filepath.Join(*stateDir, "update"), *updateTarget, version)
+	upd.Logf = log.Printf
+	upd.Restart = func() {
+		log.Printf("自更新：退出进程，由 procd 重新拉起新版本")
+		os.Exit(0)
+	}
+	updAction := selfupdate.StartupNone
+	if *selfUpdate {
+		action, err := upd.OnStartup()
+		if err != nil {
+			log.Printf("自更新：启动检查失败: %v", err)
+		}
+		updAction = action
+		if updAction == selfupdate.StartupRolledBack {
+			log.Printf("自更新：新版本未能稳定启动，已恢复上一版本；退出后重新拉起")
+			time.Sleep(200 * time.Millisecond)
+			return 3
 		}
 	}
 
@@ -125,6 +155,30 @@ func runDaemon(args []string) int {
 	}, m)
 	if err != nil {
 		log.Fatalf("初始化失败: %v", err)
+	}
+	if *selfUpdate {
+		srv.SetUpdater(upd)
+	}
+	if updAction == selfupdate.StartupTentative {
+		// Health check: the new version must answer /api/v1/info with its own
+		// version for the whole delay before the pending marker is committed.
+		// Otherwise exit non-zero so procd restarts us (another attempt, and
+		// after MaxStartupAttempts the previous binary is restored).
+		addr := localAddr(*listen)
+		go func() {
+			ok := upd.WaitHealthy(upd.HealthDelay, func() bool {
+				return infoReportsVersion(addr, version)
+			})
+			if ok {
+				if err := upd.Commit(); err != nil {
+					log.Printf("自更新：提交记录失败: %v", err)
+				}
+				return
+			}
+			log.Printf("自更新：新版本 %s 健康检查未通过（%s 未正常响应），退出等待重启或回滚", version, addr)
+			time.Sleep(200 * time.Millisecond)
+			os.Exit(3)
+		}()
 	}
 
 	// First run: open a pairing window automatically so the device is usable
@@ -223,4 +277,25 @@ func portOf(addr string) int {
 		return 8080
 	}
 	return n
+}
+
+// infoReportsVersion probes the local HTTP API and reports whether /api/v1/info
+// answers with version == want (the self-update health check).
+func infoReportsVersion(addr, want string) bool {
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := client.Get("http://" + addr + "/api/v1/info")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var info struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&info); err != nil {
+		return false
+	}
+	return info.Version == want
 }
