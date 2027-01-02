@@ -228,20 +228,26 @@ final class CallAudioPolicyTests: XCTestCase {
 
     func testIncomingFailureActionFallsBackToLiveCommunicationKitOnlyWhenPossible() {
         typealias A = CallAudioPolicy.IncomingFailureAction
+        // Function values are called positionally (no argument labels).
         let a = CallAudioPolicy.incomingFailureAction
+        func act(_ kind: CallAudioPolicy.CallKitIncomingError,
+                 _ pref: CallAudioPolicy.CallUIPreference,
+                 _ supported: Bool) -> A {
+            a(kind, pref, supported)
+        }
         // unentitled + LCK available: re-report the same call through LCK.
-        XCTAssertEqual(a(.unentitled, preference: .auto, supportsLiveCommunicationKit: true), .fallbackToLiveCommunicationKit)
-        XCTAssertEqual(a(.unentitled, preference: .liveCommunicationKit, supportsLiveCommunicationKit: true), .fallbackToLiveCommunicationKit)
+        XCTAssertEqual(act(.unentitled, .auto, true), .fallbackToLiveCommunicationKit)
+        XCTAssertEqual(act(.unentitled, .liveCommunicationKit, true), .fallbackToLiveCommunicationKit)
         // No LCK (or CallKit forced): latch the local fallback for this build.
-        XCTAssertEqual(a(.unentitled, preference: .auto, supportsLiveCommunicationKit: false), .latchUnavailable)
-        XCTAssertEqual(a(.unentitled, preference: .liveCommunicationKit, supportsLiveCommunicationKit: false), .latchUnavailable)
-        XCTAssertEqual(a(.unentitled, preference: .callKit, supportsLiveCommunicationKit: true), .latchUnavailable)
+        XCTAssertEqual(act(.unentitled, .auto, false), .latchUnavailable)
+        XCTAssertEqual(act(.unentitled, .liveCommunicationKit, false), .latchUnavailable)
+        XCTAssertEqual(act(.unentitled, .callKit, true), .latchUnavailable)
         // Transient / other failures never fall back and never latch.
         let transient: [CallAudioPolicy.CallKitIncomingError] = [.duplicateUUID, .filteredByDoNotDisturb, .filteredByBlockList, .other]
         for kind in transient {
-            XCTAssertEqual(a(kind, preference: .auto, supportsLiveCommunicationKit: true), .giveUp)
-            XCTAssertEqual(a(kind, preference: .auto, supportsLiveCommunicationKit: false), .giveUp)
-            XCTAssertEqual(a(kind, preference: .liveCommunicationKit, supportsLiveCommunicationKit: true), .giveUp)
+            XCTAssertEqual(act(kind, .auto, true), .giveUp)
+            XCTAssertEqual(act(kind, .auto, false), .giveUp)
+            XCTAssertEqual(act(kind, .liveCommunicationKit, true), .giveUp)
         }
     }
 
