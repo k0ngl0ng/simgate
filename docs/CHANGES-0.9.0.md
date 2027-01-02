@@ -344,6 +344,18 @@
 - 仅设备端 + 内嵌 PWA；iOS App 与协议其余部分不变，无需重新配对（现有 token 继续有效，刷新 8443 页面即可看到按钮）。
 
 
+## 31. iOS v0.9.18（build 72，2027-01-02）：CallAudio 策略纯函数化 + CallKit 拒绝降级
+
+- 需求：把 0.9.16/0.9.17 两轮扬声器修复中散落在 `CallAudio` 的判定抽成可单测纯函数并补单测；CallKit 权限被拒（`unentitled`）时优雅降级，系统回调中的未知 UUID 动作不再破坏状态。
+- 新增 `ios/SIMGate/CallAudioPolicy.swift`（纯 Foundation，同时编入 App target 与 SwiftPM 库 `SIMGatePolicy`）：`startSessionPlan(engineRunning:callKitManaged:sessionIsVoice:)`（keepCallKitSession / configure / reactivate / leaveCallKit 全表）、`shouldResetPerCallState`、`overrideToSpeaker`、`shouldDeactivateSession`、`RoutePort`/`isBuiltInRoute`、`adoptedSpeakerFromSystemRoute`（仅 `routeArmed && callKitOwned && sessionWanted && enginePresent && !recovering` 且纯内置听筒/扬声器路由、值变化才采用）、`SpeakerVerifyDecision`（ignore/ok/repair/giveUp，`maxSpeakerRepairs = 4`）、`isCallKitManaged`、`shouldEndPendingReportForInAppAnswer`、`shouldRebuildEngineAfterCallKitActivation`、`didActivateNeedsCategory`、`CallKitIncomingError` + `classifyIncomingReportFailure`（`com.apple.CallKit.error.incomingcall`：1 unentitled / 2 duplicateUUID / 3 DND / 4 blocklist）、`shouldLatchCallKitUnavailable`（仅 unentitled）、`callKitUnavailableStamp(version:build:)`。
+- `CallAudio.swift` / `CallKitBridge.swift`：`start()`、会话启动（按计划 keep/reactivate/configure/leave）、`configureSession`、`stopEngine`、`syncSpeakerFromRoute`、`scheduleSpeakerVerify`、`didActivate` 全部改为调用策略函数，行为与 0.9.17 等价；`reportIncoming` 在锁存降级时直接返回 false 不再请求系统界面，失败回调解析 `NSError` 分类并在 `unentitled` 时写 `UserDefaults["simgate.callkit.unentitledStamp"] = "<version>(<build>)"` 持久化（升级版本/构建号自动解除重试）；`unavailableReason` 给出说明；`resetUnavailable()` 手动清除；所有 delegate 动作（answer/end/hold/mute/group/dtmf/start）对未知 UUID 调 `onStaleAction` 并计数（修了 `CXAnswerCallAction` 无条件 `systemAnsweredUUIDs.insert` 的问题）。
+- `AppModel.swift` / `Views/SettingsView.swift`：新增 `@Published callKitUnavailable`，`onStaleAction` 写入音频日志 `callkit stale action ignored: …`；`presentSystemIncoming` 在降级时置 `callKitUnavailable`/`callKitError` 并走本地铃声 + 重复通知；`systemIncomingFailed` 同步降级状态；`setSystemCallUI(true)` 与新增 `retrySystemCallUI()` 清除锁存；设置页降级时标题改「系统来电界面已降级」并显示「重试系统来电界面」按钮。
+- 测试与 CI：新增 `ios/Package.swift`（swift-tools 5.9，library `SIMGatePolicy` 直接编译 `SIMGate/CallAudioPolicy.swift`，testTarget 显式 `dependencies: ["SIMGatePolicy"]`）与 `ios/Tests/SIMGatePolicyTests/CallAudioPolicyTests.swift`（XCTest 表驱动覆盖 startSessionPlan 8 组合、每通重置、覆盖输出、停会话、路由采用/忽略、校验 ignore/ok/repair/giveUp、CallKit 所有权、错误域/码分类、仅 unentitled 锁存、版本戳）；`project.pbxproj` 将 `CallAudioPolicy.swift` 加入 App target 并升 `MARKETING_VERSION` 0.9.18；`.github/workflows/ios.yml` 在 Build 前执行 `cd ios && swift test`，触发路径加 `ios/Package.swift`、`ios/Tests/**`。
+- CI 记录：run 71（`67c2989`）`swift test` 失败 `unable to resolve module dependency: 'SIMGatePolicy'`（测试 target 未声明依赖）→ `9e2c453` 修复；run 72（`53298038908`）首次 job 在自托管 runner 排队 15 分钟被取消（`cancelled`，非代码失败），`rerun` 第 2 次尝试通过：**17 tests, 0 failures**，`Build SIMGate (unsigned)` / `Verify stamped version` / `Package unsigned IPA` 全部成功。
+- 产物：`SIMGate-0.9.18-build72.ipa` 1,602,249 B，md5 `86e5cab37a97e73239b425f79b56f2ed`（App 二进制 4,476,016 B，md5 `904fa3dd5ec3da71262329be06fdc00d`）；Info.plist `CFBundleShortVersionString 0.9.18` / `CFBundleVersion 72`、`DTSDKName iphoneos27.1`、最低 iOS 16.0；二进制含 `simgate.callkit.unentitledStamp`、`callkit stale action ignored`、「系统来电界面已降级」「重试系统来电界面」符号。GitHub Release `v0.9.18`（`target_commitish 9e2c453c1e0421167046229dfc7081d13b1c123e`，资产 `SIMGate-0.9.18-build72.ipa`）已发布。
+- 待实机验证：锁屏 CallKit 扬声器/键盘与跨通话扬声器状态回归；`unentitled` 降级提示与「重试系统来电界面」；未知 UUID 动作日志。
+- 仅 iOS；设备端代码与协议不变，无需重新配对。
+
 ## 32. 设备端 v0.9.9（2027-01-02）：Ed25519 签名自更新
 
 - 目标：设备不再只能靠 SSH 传二进制升级；后台页面/接口上传签名包即可自更新，且失败自动回滚、通话中不更新、配置与配对不受影响。
