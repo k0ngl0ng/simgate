@@ -36,6 +36,7 @@ let package = Package(
         ),
         .testTarget(
             name: "SIMGatePolicyTests",
+            dependencies: ["SIMGatePolicy"],
             path: "Tests/SIMGatePolicyTests"
         )
     ]
