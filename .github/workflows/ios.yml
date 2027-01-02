@@ -7,6 +7,8 @@ on:
       - 'ios/SIMGate/**'
       - 'ios/SIMGateShare/**'
       - 'ios/SIMGate.xcodeproj/**'
+      - 'ios/Package.swift'
+      - 'ios/Tests/**'
       - '.github/workflows/ios.yml'
 
 jobs:
@@ -30,6 +32,11 @@ jobs:
           done
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos
+
+      - name: Run call-audio policy unit tests
+        run: |
+          cd ios
+          swift test
 
       - name: Build SIMGate (unsigned)
         run: |

@@ -407,7 +407,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         stopStreams()
         generation += 1
         let gen = generation
-        if !sessionWanted {
+        if CallAudioPolicy.shouldResetPerCallState(sessionWanted: sessionWanted) {
             // Fresh call: never inherit the previous call's speaker choice.
             speakerOn = false
             setSpeakerBoost(false)
@@ -450,9 +450,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
 
         let ckManaging = CallKitBridge.shared.isManaging(callID: callID)
         let ckAnswered = CallKitBridge.shared.isSystemAnswered(callID: callID)
-        var callKitManaged = ckManaging && ckAnswered
+        var callKitManaged = CallAudioPolicy.isCallKitManaged(reported: ckManaging, systemAnswered: ckAnswered)
         note("callkit managing=\(ckManaging ? 1 : 0) answered=\(ckAnswered ? 1 : 0)")
-        if ckManaging && !ckAnswered {
+        if CallAudioPolicy.shouldEndPendingReportForInAppAnswer(reported: ckManaging, systemAnswered: ckAnswered) {
             // Pending (never answered in system UI) CallKit report: it never
             // activates the session for us, so end it and take the session over.
             let ended = CallKitBridge.shared.endPendingCallForInAppAnswer(callID: callID)
@@ -469,8 +469,10 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             // player keeps consuming buffers while the input tap never fires
             // again (micPeak=0 for the whole call). Rebuild on the settled
             // session.
-            if active, engine != nil,
-               engineActivationSeq < CallKitBridge.shared.activationCount {
+            if CallAudioPolicy.shouldRebuildEngineAfterCallKitActivation(
+                callKitActive: active, enginePresent: engine != nil,
+                engineActivationSeq: engineActivationSeq,
+                currentActivationCount: CallKitBridge.shared.activationCount) {
                 note("engine predates CallKit activation (seq \(engineActivationSeq) < \(CallKitBridge.shared.activationCount)); rebuilding")
                 teardownEngineOnly()
             }
@@ -482,43 +484,48 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
 
         do {
             let s = AVAudioSession.sharedInstance()
-            if engine == nil || !(engine?.isRunning ?? false) {
-                if engine != nil || isRunning {
-                    note("prewarmed engine no longer running; rebuilding")
-                }
+            let engineRunning = engine != nil && (engine?.isRunning ?? false)
+            let sessionIsVoice = s.category == .playAndRecord && s.mode == .voiceChat
+            let plan = CallAudioPolicy.startSessionPlan(
+                engineRunning: engineRunning,
+                callKitManaged: callKitManaged,
+                sessionIsVoice: sessionIsVoice)
+            switch plan {
+            case .keepCallKitSession:
                 // CallKit already activated the session, but only skip our own
                 // setup while the session still carries the voice category:
                 // anything that switched it back to .playback (ringer /
-                // keep-alive) must be undone or the engine runs without a mic.
-                if callKitManaged, s.category == .playAndRecord, s.mode == .voiceChat {
-                    note("callkit session kept: " + Self.sessionSummary(s))
-                    try? s.setActive(true)
-                } else {
-                    if callKitManaged {
-                        note("callkit session was: " + Self.sessionSummary(s) + " — reconfiguring")
-                    }
+                // keep-alive) would leave the engine running without a mic.
+                note("callkit session kept: " + Self.sessionSummary(s))
+                try? s.setActive(true)
+            case .configure:
+                if callKitManaged {
+                    note("callkit session was: " + Self.sessionSummary(s) + " — reconfiguring")
+                } else if engineRunning, !sessionIsVoice {
+                    note("session changed since prewarm; reconfiguring")
+                }
+                try configureSession()
+            case .reactivate:
+                // Re-applying setCategory to the already-configured session
+                // while the engine renders can make the engine stop
+                // (configuration change) and leave the call silent even though
+                // HTTP streaming is up; only re-assert active and reconfigure
+                // if that throws.
+                do {
+                    try s.setActive(true)
+                } catch {
+                    note("re-setActive failed: " + Self.describe(error))
                     try configureSession()
+                }
+            case .leaveCallKit:
+                break
+            }
+            if !engineRunning {
+                if engine != nil || isRunning {
+                    note("prewarmed engine no longer running; rebuilding")
                 }
                 try startEngine()
             } else {
-                // Prewarmed engine: only re-assert the session when something
-                // changed it since prewarm. Re-applying setCategory to the
-                // already-configured session while the engine renders can make
-                // the engine stop (configuration change) and leave the call
-                // silent even though HTTP streaming is up.
-                if !callKitManaged {
-                    if s.category != .playAndRecord || s.mode != .voiceChat {
-                        note("session changed since prewarm; reconfiguring")
-                        try configureSession()
-                    } else {
-                        do {
-                            try s.setActive(true)
-                        } catch {
-                            note("re-setActive failed: " + Self.describe(error))
-                            try configureSession()
-                        }
-                    }
-                }
                 micLock.lock()
                 micSamples.removeAll(keepingCapacity: true)
                 micLock.unlock()
@@ -636,7 +643,8 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             // .speaker override from the previous call must not survive into
             // the next call; mid-call CallKit toggles are adopted through
             // syncSpeakerFromRoute + applySpeakerRoute instead of here.
-            try session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
+            try session.overrideOutputAudioPort(
+                CallAudioPolicy.overrideToSpeaker(speakerOn: speakerOn) ? .speaker : .none)
         } catch {
             note("configure override failed: " + Self.describe(error))
         }
@@ -711,8 +719,10 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         let session = AVAudioSession.sharedInstance()
         // Never deactivate while CallKit still manages a call: fighting
         // CallKit for the session causes the '!int' activation loops.
-        if !callKitOwned, !CallKitBridge.shared.managesAnyCall,
-           session.category.rawValue == AVAudioSession.Category.playAndRecord.rawValue {
+        if CallAudioPolicy.shouldDeactivateSession(
+            callKitOwned: callKitOwned,
+            callKitManagesAnyCall: CallKitBridge.shared.managesAnyCall,
+            categoryIsPlayAndRecord: session.category.rawValue == AVAudioSession.Category.playAndRecord.rawValue) {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
         }
     }
@@ -954,17 +964,26 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         // System CallKit UI is the only source we adopt from, and only during
         // a live call. Ignore teardown / startup route changes: they still
         // carry the previous call's leftover .speaker route.
-        guard routeSyncArmed, callKitOwned, sessionWanted, engine != nil, !recovering else { return }
-        let ports = route.outputs.map { $0.portType }
-        guard !ports.isEmpty,
-              ports.allSatisfy({ $0 == .builtInReceiver || $0 == .builtInSpeaker }) else { return }
-        let actual = ports.contains(.builtInSpeaker)
-        guard actual != speakerOn else { return }
+        guard let actual = CallAudioPolicy.adoptedSpeakerFromSystemRoute(
+            routeArmed: routeSyncArmed,
+            callKitOwned: callKitOwned,
+            sessionWanted: sessionWanted,
+            enginePresent: engine != nil,
+            recovering: recovering,
+            ports: route.outputs.map { Self.policyPort($0.portType) },
+            currentSpeakerOn: speakerOn) else { return }
         speakerOn = actual
         setSpeakerBoost(actual)
         speakerRequestGen += 1
         speakerRepairCount = 0
         note("speaker synced from system route: \(actual ? 1 : 0) route=[\(Self.routeSummary())]")
+    }
+
+    /// Map an AVAudioSession port to the policy's coarse route class.
+    private static func policyPort(_ port: AVAudioSession.Port) -> CallAudioPolicy.RoutePort {
+        if port == .builtInSpeaker { return .speaker }
+        if port == .builtInReceiver { return .receiver }
+        return .other
     }
 
     /// Apply the wanted earpiece/speaker route through
@@ -1004,19 +1023,24 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             Task { @MainActor in
-                guard self.speakerRequestGen == gen, self.speakerOn == want, self.engine != nil, !self.recovering else { return }
-                let ports = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType }
-                guard !ports.isEmpty,
-                      ports.allSatisfy({ $0 == .builtInReceiver || $0 == .builtInSpeaker }) else { return }
-                let actual = ports.contains(.builtInSpeaker)
-                if actual != want {
-                    guard self.speakerRepairCount < 4 else {
-                        self.note("speaker still \(actual ? "speaker" : "receiver") want=\(want ? "speaker" : "receiver") after \(self.speakerRepairCount) repairs — giving up")
-                        return
-                    }
+                let ports = AVAudioSession.sharedInstance().currentRoute.outputs.map { Self.policyPort($0.portType) }
+                let decision = CallAudioPolicy.speakerVerifyDecision(
+                    generationMatches: self.speakerRequestGen == gen,
+                    speakerWantedMatches: self.speakerOn == want,
+                    enginePresent: self.engine != nil,
+                    recovering: self.recovering,
+                    ports: ports,
+                    wantSpeaker: want,
+                    repairCount: self.speakerRepairCount)
+                switch decision {
+                case .ignore, .ok:
+                    return
+                case .repair:
                     self.speakerRepairCount += 1
-                    self.note("speaker verify mismatch want=\(want ? 1 : 0) actual=\(ports.map { $0.rawValue }) — reconfiguring (#\(self.speakerRepairCount))")
+                    self.note("speaker verify mismatch want=\(want ? 1 : 0) actual=\(ports) — reconfiguring (#\(self.speakerRepairCount))")
                     self.reconfigureForSpeaker(reason: "verify")
+                case .giveUp:
+                    self.note("speaker still \(ports.contains(.speaker) ? "speaker" : "receiver") want=\(want ? "speaker" : "receiver") after \(self.speakerRepairCount) repairs — giving up")
                 }
             }
         }

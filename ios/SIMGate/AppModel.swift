@@ -96,6 +96,9 @@ final class AppModel: ObservableObject {
     @Published var useSystemCallUI = true
     /// Last CallKit reportNewIncomingCall failure message, shown in Settings.
     @Published var callKitError: String?
+    /// CallKit was refused with `unentitled` for this build and is latched
+    /// off (local ringer + notifications take over) until retried / updated.
+    @Published var callKitUnavailable = false
     /// Currently applied alternate app icon name (nil = default AppIcon).
     @Published var appIconName: String?
     /// System contacts (read-only snapshot; empty until access is granted).
@@ -257,6 +260,12 @@ final class AppModel: ObservableObject {
         CallKitBridge.shared.onDTMF = { [weak self] id, digits in
             Task { @MainActor in self?.systemDTMFAction(callID: id, digits: digits) }
         }
+        CallKitBridge.shared.onStaleAction = { [weak self] name in
+            Task { @MainActor in
+                self?.callAudio.note("callkit stale action ignored: \(name) uuid unknown")
+            }
+        }
+        callKitUnavailable = CallKitBridge.shared.unavailableReason != nil
         // Audio coordination diagnostics + keep-alive guard: the silent
         // keep-alive loop must never reset the shared session to .playback
         // while a call or the ringer owns it (that stops the call engine and
@@ -1132,6 +1141,11 @@ final class AppModel: ObservableObject {
         let reporting = CallKitBridge.shared.reportIncoming(
             callID: call.id, number: call.number, callerName: contactName(for: call.number))
         guard reporting else {
+            if let reason = CallKitBridge.shared.unavailableReason {
+                callKitUnavailable = true
+                callKitError = reason
+                callAudio.note("callkit latched unavailable (unentitled); using local incoming flow")
+            }
             presentLocalIncoming(call)
             return
         }
@@ -1196,7 +1210,9 @@ final class AppModel: ObservableObject {
     /// foreground-active with the in-app incoming screen already on display.
     private func systemIncomingFailed(_ callID: String, message: String?) {
         clearCallKitPending(callID)
+        callKitUnavailable = CallKitBridge.shared.unavailableReason != nil
         if let message, !message.isEmpty { callKitError = message }
+        if callKitUnavailable { callAudio.note("callkit report failed (unentitled); latched off for this build") }
         guard ringingCallID == callID else { return }
         guard let c = calls.first(where: { $0.id == callID && $0.state == "ringing" && $0.dir == "in" })
                 ?? callInfoMap[callID] else { return }
@@ -1932,6 +1948,12 @@ final class AppModel: ObservableObject {
         useSystemCallUI = on
         UserDefaults.standard.set(on, forKey: systemCallUIKey)
         callKitError = nil
+        if on {
+            // Turning the setting back on is an explicit retry: drop a
+            // previous unentitled latch so CallKit is asked again.
+            CallKitBridge.shared.resetUnavailable()
+            callKitUnavailable = false
+        }
         // A call already ringing in the background switches to the new style.
         if !isAppActive, let id = ringingCallID,
            let c = calls.first(where: { $0.id == id }) ?? callInfoMap[id] {
@@ -1943,6 +1965,15 @@ final class AppModel: ObservableObject {
                 presentLocalIncoming(c)
             }
         }
+    }
+
+    /// Clear a latched CallKit refusal and let the next background/locked
+    /// call ask for the system incoming UI again (Settings retry button).
+    func retrySystemCallUI() {
+        CallKitBridge.shared.resetUnavailable()
+        callKitUnavailable = false
+        callKitError = nil
+        callAudio.note("callkit unavailable latch cleared by user retry")
     }
 
     /// A 401 from the active device: forget only that device (its token is

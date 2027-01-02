@@ -28,6 +28,11 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     /// The system call UI's keypad sent DTMF digits (CXPlayDTMFCallAction).
     /// The provider forwards each one to the device over the DTMF API.
     var onDTMF: ((String, String) -> Void)?
+    /// A system CallKit action referenced a call UUID we no longer track
+    /// (e.g. the system rebuilt its call UI after an audio reset). It was
+    /// ignored instead of being applied to an unrelated call; reported for
+    /// the audio log.
+    var onStaleAction: ((String) -> Void)?
     /// Whether the app currently wants speaker output; re-applied when
     /// CallKit (re)activates the audio session (didActivate resets the route).
     var speakerWanted: (() -> Bool)?
@@ -42,6 +47,24 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     /// Incremented on every didActivate; lets CallAudio spot an engine that
     /// was built before the latest CallKit session (re)configuration.
     private var activationSeq = 0
+    /// System actions that arrived for an unknown call UUID.
+    private var staleActions = 0
+    /// Latched: `reportNewIncomingCall` failed with `unentitled` for this
+    /// build. CallKit stays off (local ringer + notifications take over)
+    /// until the app build changes or the user explicitly retries.
+    private var unentitledLatched = false
+    private let unavailableKey = "simgate.callkit.unentitledStamp"
+
+    /// Fixed explanation shown in Settings when the unentitled latch is set.
+    static let unavailableMessage = "系统拒绝了 CallKit 来电界面权限（unentitled），已自动降级为应用内铃声 + 重复通知提醒；系统来电界面的静音/键盘/扬声器按钮暂不可用。更新 App 版本后会自动重试，也可以在设置里点「重试」。"
+
+    /// Identity of the running build; a new version/build retries CallKit.
+    private static var buildStamp: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return CallAudioPolicy.callKitUnavailableStamp(version: version, build: build)
+    }
 
     private override init() {
         let cfg = CXProviderConfiguration(localizedName: "SIMGate")
@@ -53,6 +76,39 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         provider = CXProvider(configuration: cfg)
         super.init()
         provider.setDelegate(self, queue: .main)
+        if UserDefaults.standard.string(forKey: unavailableKey) == Self.buildStamp {
+            unentitledLatched = true
+        }
+    }
+
+    /// Non-nil while CallKit is latched off for this build (unentitled).
+    var unavailableReason: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return unentitledLatched ? Self.unavailableMessage : nil
+    }
+
+    /// Clear the unentitled latch so the next incoming call tries CallKit
+    /// again (user pressed retry / toggled the setting).
+    func resetUnavailable() {
+        lock.lock()
+        unentitledLatched = false
+        lock.unlock()
+        UserDefaults.standard.removeObject(forKey: unavailableKey)
+    }
+
+    /// Number of system actions ignored for an unknown call UUID (diagnostics).
+    var staleActionCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return staleActions
+    }
+
+    private func noteStaleAction(_ name: String) {
+        lock.lock()
+        staleActions += 1
+        lock.unlock()
+        DispatchQueue.main.async { [weak self] in self?.onStaleAction?(name) }
     }
 
     // MARK: - Reporting
@@ -62,6 +118,12 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     @discardableResult
     func reportIncoming(callID: String, number: String, callerName: String? = nil) -> Bool {
         lock.lock()
+        if unentitledLatched {
+            // CallKit refused us as unentitled for this build: fall back to
+            // the local ringer + notifications without knocking again.
+            lock.unlock()
+            return false
+        }
         if reportedUUIDs[callID] != nil {
             lock.unlock()
             return true
@@ -82,11 +144,23 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         provider.reportNewIncomingCall(with: uuid, update: update) { [weak self] error in
             guard let self else { return }
             if let error {
-                let message = error.localizedDescription
+                let ns = error as NSError
+                let kind = CallAudioPolicy.classifyIncomingReportFailure(domain: ns.domain, code: ns.code)
+                var latched = false
                 self.lock.lock()
                 self.reportedUUIDs[callID] = nil
                 self.callIDByUUID[uuid] = nil
+                if CallAudioPolicy.shouldLatchCallKitUnavailable(kind) {
+                    self.unentitledLatched = true
+                    latched = true
+                }
                 self.lock.unlock()
+                if latched {
+                    UserDefaults.standard.set(Self.buildStamp, forKey: self.unavailableKey)
+                }
+                let message = latched
+                    ? "\(Self.unavailableMessage)（\(ns.domain) \(ns.code): \(error.localizedDescription)）"
+                    : error.localizedDescription
                 DispatchQueue.main.async { self.onReportFailed?(callID, message) }
             } else {
                 DispatchQueue.main.async { self.onReportAccepted?(callID) }
@@ -264,9 +338,13 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
 
     func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
         let id = callID(for: action.callUUID)
-        lock.lock()
-        systemAnsweredUUIDs.insert(action.callUUID)
-        lock.unlock()
+        if id != nil {
+            lock.lock()
+            systemAnsweredUUIDs.insert(action.callUUID)
+            lock.unlock()
+        } else {
+            noteStaleAction("answer")
+        }
         action.fulfill()
         if let id {
             DispatchQueue.main.async { [weak self] in self?.onAnswer?(id) }
@@ -276,25 +354,31 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
     func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
         let id = forget(uuid: action.callUUID)
         action.fulfill()
-        if let id {
-            DispatchQueue.main.async { [weak self] in self?.onEnd?(id) }
+        guard let id else {
+            noteStaleAction("end")
+            return
         }
+        DispatchQueue.main.async { [weak self] in self?.onEnd?(id) }
     }
 
     func provider(_ provider: CXProvider, perform action: CXSetHeldCallAction) {
+        if callID(for: action.callUUID) == nil { noteStaleAction("hold") }
         action.fulfill()
     }
 
     func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
         let id = callID(for: action.callUUID)
         action.fulfill()
-        if let id {
-            let muted = action.isMuted
-            DispatchQueue.main.async { [weak self] in self?.onMuteChanged?(id, muted) }
+        guard let id else {
+            noteStaleAction("mute")
+            return
         }
+        let muted = action.isMuted
+        DispatchQueue.main.async { [weak self] in self?.onMuteChanged?(id, muted) }
     }
 
     func provider(_ provider: CXProvider, perform action: CXSetGroupCallAction) {
+        if callID(for: action.callUUID) == nil { noteStaleAction("group") }
         action.fulfill()
     }
 
@@ -302,11 +386,16 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         action.fulfill()
         let id = callID(for: action.callUUID)
         let digits = action.digits
-        guard let id, !digits.isEmpty else { return }
+        guard let id else {
+            noteStaleAction("dtmf")
+            return
+        }
+        guard !digits.isEmpty else { return }
         DispatchQueue.main.async { [weak self] in self?.onDTMF?(id, digits) }
     }
 
     func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        if callID(for: action.callUUID) == nil { noteStaleAction("start") }
         action.fulfill()
     }
 
@@ -318,14 +407,16 @@ final class CallKitBridge: NSObject, CXProviderDelegate {
         // engine keeps reporting isRunning=true while its input tap goes
         // silent (observed as micPeak=0 for a whole call). Only set it when
         // something actually differs.
-        if audioSession.category != .playAndRecord
-            || audioSession.mode != .voiceChat
-            || !audioSession.categoryOptions.contains(.allowBluetooth) {
+        if CallAudioPolicy.didActivateNeedsCategory(
+            categoryIsPlayAndRecord: audioSession.category == .playAndRecord,
+            modeIsVoiceChat: audioSession.mode == .voiceChat,
+            allowBluetoothSet: audioSession.categoryOptions.contains(.allowBluetooth)) {
             try? audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
         }
         // Activation resets the output route; re-assert speaker/earpiece.
         if let want = speakerWanted?() {
-            try? audioSession.overrideOutputAudioPort(want ? .speaker : .none)
+            try? audioSession.overrideOutputAudioPort(
+                CallAudioPolicy.overrideToSpeaker(speakerOn: want) ? .speaker : .none)
         }
         lock.lock()
         audioActive = true

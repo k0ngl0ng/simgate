@@ -130,12 +130,18 @@ struct SettingsView: View {
                     ))
                     if let err = model.callKitError {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("上次系统来电上报失败")
+                            Text(model.callKitUnavailable ? "系统来电界面已降级" : "上次系统来电上报失败")
                                 .font(.system(size: 13, weight: .semibold))
                             Text(err)
                                 .font(.system(size: 12))
                                 .foregroundColor(.red)
                                 .fixedSize(horizontal: false, vertical: true)
+                            if model.callKitUnavailable {
+                                Button("重试系统来电界面") {
+                                    model.retrySystemCallUI()
+                                }
+                                .font(.system(size: 13))
+                            }
                         }
                     }
                 } header: {
