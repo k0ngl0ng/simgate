@@ -305,3 +305,17 @@
 - 版本：`MARKETING_VERSION` 0.9.14 → **0.9.15**；提交 `9a30d36`；CI run 65（build 65）。
 - 产物：`SIMGate-unsigned-ipa/SIMGate-0.9.15-build65.ipa`（1,594,141 B，md5 `bbda1570eb2ddc644788a59191d6e228`，Info.plist `0.9.15` / `65`，SDK `iphoneos27.1`）；二进制字符串校验含「已配对设备」「当前设备」「配对新的设备」「解除当前设备配对」「正在通话中，请先挂断再切换设备」；Release `v0.9.15` 已发布并上传 IPA。
 - 不受影响：设备端协议与 simgated 无需改动；同一时间只连接一台设备，来电/短信/后台保活只跟随当前设备。
+
+## 28. iOS v0.9.16（仅 iOS，2027-01-02）：CallKit 系统通话界面的拨号键盘与扬声器
+
+- 问题（实机反馈）：来电从系统 CallKit 界面接听后，系统通话界面的「扬声器」「拨号键盘」无响应；「更多选项 → 跳转到 SIMGate」正常。设备端与协议无问题，属 iOS 端 CallKit 集成缺失。
+- 拨号键盘（DTMF）：
+  - 根因：`CallKitBridge.reportIncoming` / `markConnected` 的 `CXCallUpdate.supportsDTMF` 一直是 `false`（系统因此不提供键盘动作）；并且 `provider(_:perform: CXPlayDTMFCallAction)` 只 `action.fulfill()`，没有把数字发给设备。
+  - 修复：两处 `supportsDTMF = true`；`CallKitBridge` 新增 `onDTMF: ((String, String) -> Void)?`（callID, digits），`CXPlayDTMFCallAction` 里 `fulfill()` 后 `DispatchQueue.main.async { onDTMF?(id, action.digits) }`；`AppModel.init` 挂接回调 → 新增 `systemDTMFAction(callID:digits:)`，逐字符调用既有 `sendDTMF`（`POST /api/v1/call/dtmf`，与 App 内键盘同一路径）；日志 `callkit dtmf action call=… digits=…`。
+- 扬声器：
+  - 根因：CallKit 系统通话界面的扬声器按钮由系统直接翻转共享 `AVAudioSession` 的输出路由（builtInSpeaker ↔ builtInReceiver），没有 `CXProviderDelegate` 回调；`CallAudio` 的 `speakerOn` 始终不知道系统改了路由，且 `routeChangeNotification` 触发 `recoveryTick()` → `configureSession()` 会用 `overrideOutputAudioPort(speakerOn ? .speaker : .none)`（`speakerOn` 仍是 false → `.none`）把系统选择的扬声器改回听筒，按钮看起来没反应；下行免提增益（`dlSpeakerBoost`）也未跟随。
+  - 修复：`CallAudio` 在 route change 时调用新增的 `syncSpeakerFromRoute(_:)`：若输出全是内置听筒/扬声器，以实际路由为准更新 `speakerOn`、`setSpeakerBoost`、`speakerRequestGen`（放弃旧的 verify/repair 请求）并记日志 `speaker synced from system route: 0/1`；`configureSession()` 仅在 `speakerOn == true || !callKitOwned` 时才调用 `overrideOutputAudioPort`（CallKit 接管会话且目标为听筒时不再抢路由）。
+  - 不涉及：非内置输出（耳机/蓝牙/AirPlay）仍由系统路由管理，`syncSpeakerFromRoute` 不接管。
+- 版本：`MARKETING_VERSION` 0.9.15 → **0.9.16**；提交 `398feae`；CI run 67（build 67）。
+- 产物：CI run 67（第 5 次尝试成功，前 4 次排队 15 分钟未分到 `xcode-27` runner 被取消）→ `SIMGate-unsigned-ipa/SIMGate-0.9.16-build67.ipa`（1,596,847 B，md5 `cec3b032edd6bcea2e8758723e922ad8`，Info.plist `0.9.16` / `67`，SDK `iphoneos27.1`）；二进制字符串校验：含 `callkit dtmf action`、`speaker synced from system route`、`callkit mute action`；Release `v0.9.16` 已发布并上传 IPA（asset id 987671503）。
+- 不受影响：设备端 0.9.7 与协议不变；多设备切换、来电/通话、短信功能不变。
