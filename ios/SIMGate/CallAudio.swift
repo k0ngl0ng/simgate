@@ -135,6 +135,11 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     private var recovering = false
     private var speakerRequestGen = 0
     private var speakerRepairCount = 0
+    /// Only adopt the output route chosen by the system CallKit UI while a
+    /// call we own is live. Route changes during teardown/new-call start (a
+    /// leftover speaker override from the previous call) must never latch
+    /// speakerOn = true for the next call.
+    private var routeSyncArmed = false
     // Microphone health (guarded by micLock): when the input tap last fired,
     // how many callbacks/frames arrived since the last 2 s report, and how
     // many converts failed. A streaming call with tap=0 means the engine's
@@ -402,6 +407,11 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         stopStreams()
         generation += 1
         let gen = generation
+        if !sessionWanted {
+            // Fresh call: never inherit the previous call's speaker choice.
+            speakerOn = false
+            setSpeakerBoost(false)
+        }
         micRepairAttempts = 0
         retryAfterResponse = false
         errorText = nil
@@ -587,6 +597,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         setSpeakerBoost(false)
         isMuted = false
         speakerRepairCount = 0
+        routeSyncArmed = false
         micLock.lock()
         mutedFlag = false
         micSamples.removeAll(keepingCapacity: true)
@@ -621,14 +632,11 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
             throw AudioStageError(stage: "激活音频会话", underlying: error)
         }
         do {
-            // With CallKit-answered calls the system in-call UI owns the
-            // speaker button (it changes the route itself, no delegate
-            // callback). Only override to .none when we own the session;
-            // otherwise a configure after the user tapped speaker in the
-            // system UI would yank the route back to the earpiece.
-            if speakerOn || !callKitOwned {
-                try session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
-            }
+            // Every fresh configure re-asserts the per-call route. A leftover
+            // .speaker override from the previous call must not survive into
+            // the next call; mid-call CallKit toggles are adopted through
+            // syncSpeakerFromRoute + applySpeakerRoute instead of here.
+            try session.overrideOutputAudioPort(speakerOn ? .speaker : .none)
         } catch {
             note("configure override failed: " + Self.describe(error))
         }
@@ -712,6 +720,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     @MainActor
     private func stopInternal() {
         sessionWanted = false
+        routeSyncArmed = false
         if isRecording { stopRecording() }
         stopStreams()
         stopEngine()
@@ -942,6 +951,10 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     /// alone — those are handled by the system route, not our toggle.
     @MainActor
     private func syncSpeakerFromRoute(_ route: AVAudioSessionRouteDescription) {
+        // System CallKit UI is the only source we adopt from, and only during
+        // a live call. Ignore teardown / startup route changes: they still
+        // carry the previous call's leftover .speaker route.
+        guard routeSyncArmed, callKitOwned, sessionWanted, engine != nil, !recovering else { return }
         let ports = route.outputs.map { $0.portType }
         guard !ports.isEmpty,
               ports.allSatisfy({ $0 == .builtInReceiver || $0 == .builtInSpeaker }) else { return }
@@ -961,6 +974,9 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
     @MainActor
     private func applySpeakerRoute(reason: String) {
         let want = speakerOn
+        // From here on the route belongs to this call: a system CallKit
+        // speaker toggle may be adopted.
+        routeSyncArmed = true
         setSpeakerBoost(want)
         speakerRequestGen += 1
         let gen = speakerRequestGen
@@ -1012,6 +1028,7 @@ final class CallAudio: NSObject, ObservableObject, @unchecked Sendable {
         recovering = true
         defer { recovering = false }
         speakerRequestGen += 1
+        routeSyncArmed = true
         let gen = speakerRequestGen
         let want = speakerOn
         let session = AVAudioSession.sharedInstance()
