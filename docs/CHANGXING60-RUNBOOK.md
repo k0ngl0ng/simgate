@@ -70,8 +70,8 @@
 ### 1.5 iOS App
 
 - 源码 `ios/`，CI `.github/workflows/ios.yml`（`macos-15-intel`）打未签名 IPA，版本 `MARKETING_VERSION` 在 pbxproj，构建号 = Actions run 序号。
-- 当前发布：**v0.9.16 build 67（CallKit 系统通话界面的「拨号键盘」「扬声器」修复：supportsDTMF=true + CXPlayDTMFCallAction 转发 DTMF；routeChange 同步系统扬声器路由；此前 v0.9.15 多设备配对记忆与切换、v0.9.14 配对页不再显示热点口令、v0.9.13 拨号/通话页设备电量、短信卡1/卡2 选择，v0.9.12 设备后台内嵌，v0.9.11 配对带实例 ID；设备端二进制 0.9.7（电量 / 双卡短信接口 / LYM-10K 音频支持）已装到畅行60（2026-01-02），另装有 UFI-TOOLS 1.3.3-r15 插件）** — https://github.com/k0ngl0ng/simgate/releases/tag/v0.9.16
-- 本地 IPA 存档：`SIMGate-unsigned-ipa/SIMGate-0.9.16-build67.ipa`（1,596,847 B，md5 `cec3b032edd6bcea2e8758723e922ad8`；已被 `.gitignore` 忽略，只通过 Release 分发）
+- 当前发布：**v0.9.17 build 69（修复上一通打开扬声器后下一通有时默认仍是扬声器：仅活动通话内采用系统路由；此前 v0.9.16 CallKit 系统通话界面的「拨号键盘」「扬声器」修复：supportsDTMF=true + CXPlayDTMFCallAction 转发 DTMF；routeChange 同步系统扬声器路由；此前 v0.9.15 多设备配对记忆与切换、v0.9.14 配对页不再显示热点口令、v0.9.13 拨号/通话页设备电量、短信卡1/卡2 选择，v0.9.12 设备后台内嵌，v0.9.11 配对带实例 ID；设备端二进制 0.9.7（电量 / 双卡短信接口 / LYM-10K 音频支持）已装到畅行60（2026-01-02），另装有 UFI-TOOLS 1.3.3-r15 插件）** — https://github.com/k0ngl0ng/simgate/releases/tag/v0.9.17
+- 本地 IPA 存档：`SIMGate-unsigned-ipa/SIMGate-0.9.17-build69.ipa`（1,596,570 B，md5 `76aa46ed0e96a4bbc00d0d98f313e949`；已被 `.gitignore` 忽略，只通过 Release 分发）
 - Sideloadly 安装时 **Bundle ID 必须保持 `com.simgate.app`**（分享扩展是 `com.simgate.app.share`，改主 ID 扩展装不上）；免费 Apple ID 签名 7 天需重装。
 
 ---
@@ -242,7 +242,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
      "http://192.168.9.1:8080/api/v1/call/hangup?id=<call-id>"
 ```
 
-iPhone 侧：连热点 → 打开 SIMGate → 「设置 → 关于」应为 `0.9.16 / 67`（设备端 `simgated version` 为 0.9.6，待升 0.9.7） → 拨 10010 测双向语音（加密帧，应正常出声）、静音、免提、DTMF 键盘 → 来电测锁屏/后台全屏（CallKit，设置可开关）→ 发一条短信 / 收一条短信 → 联系人页授权读通讯录 → 系统通讯录「共享联系人 → SIMGate」。
+iPhone 侧：连热点 → 打开 SIMGate → 「设置 → 关于」应为 `0.9.17 / 69`（设备端 `simgated version` 为 0.9.6，待升 0.9.7） → 拨 10010 测双向语音（加密帧，应正常出声）、静音、免提、DTMF 键盘 → 来电测锁屏/后台全屏（CallKit，设置可开关）→ 发一条短信 / 收一条短信 → 联系人页授权读通讯录 → 系统通讯录「共享联系人 → SIMGate」。
 
 ---
 
@@ -256,7 +256,7 @@ iPhone 侧：连热点 → 打开 SIMGate → 「设置 → 关于」应为 `0.9
 4. **e5 本机静音**：写 `/etc/config/e5-plugin-phone`（`ring_sound=0`、`ring_tone=call`）与 `/etc/config/e5-notify`（`sms.sound=0`、`vibrate=1`）。
 5. **SIMGate**：按 [`DEVICE-DEPLOY.md`](DEVICE-DEPLOY.md) §1–§3 编译（`CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o /tmp/simgated.new ./cmd/simgated`）、上传二进制 + `deploy/install-e5.sh` + `deploy/simgated-e5.init`；设备上 `sh /tmp/install-e5.sh /tmp/simgated.new --backup`（自动装到 `/usr/bin/simgated`、写 `/etc/init.d/simgated`（按需改 `-name`）、设 `e5-audio`/`e5-plugin-phone`/`e5-notify`、补 `/etc/sysupgrade.conf`、启动并验证）。然后 `simgated pair -ttl 3600` 生成配对码。
 6. **持久备份**：按 §2 生成 `/etc/e5/simgate-backup.tar.gz` 与 `/etc/e5/openclash-backup.tar.gz`（新设备的 CA/令牌不同，不要直接套用旧设备的备份，除非就是想克隆旧设备 —— 克隆后旧 iPhone 的 App 直接可用）。
-7. **iPhone**：装 Release 页的 `SIMGate-<ver>-build<N>.ipa`（Sideloadly，Bundle ID `com.simgate.app`；当前 `SIMGate-0.9.16-build67.ipa`）→ 连新设备热点 → 打开 App 引导/配对。**新设备是新 CA**：需按 App 提示重新信任（旧的 `SIMGate Local CA` 描述文件删掉再装新的），并重新配对。
+7. **iPhone**：装 Release 页的 `SIMGate-<ver>-build<N>.ipa`（Sideloadly，Bundle ID `com.simgate.app`；当前 `SIMGate-0.9.17-build69.ipa`）→ 连新设备热点 → 打开 App 引导/配对。**新设备是新 CA**：需按 App 提示重新信任（旧的 `SIMGate Local CA` 描述文件删掉再装新的），并重新配对。
 
 ---
 

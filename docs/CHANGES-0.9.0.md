@@ -319,3 +319,16 @@
 - 版本：`MARKETING_VERSION` 0.9.15 → **0.9.16**；提交 `398feae`；CI run 67（build 67）。
 - 产物：CI run 67（第 5 次尝试成功，前 4 次排队 15 分钟未分到 `xcode-27` runner 被取消）→ `SIMGate-unsigned-ipa/SIMGate-0.9.16-build67.ipa`（1,596,847 B，md5 `cec3b032edd6bcea2e8758723e922ad8`，Info.plist `0.9.16` / `67`，SDK `iphoneos27.1`）；二进制字符串校验：含 `callkit dtmf action`、`speaker synced from system route`、`callkit mute action`；Release `v0.9.16` 已发布并上传 IPA（asset id 987671503）。
 - 不受影响：设备端 0.9.7 与协议不变；多设备切换、来电/通话、短信功能不变。
+
+## 29. iOS v0.9.17（仅 iOS，2027-01-02）：扬声器状态泄漏到下一次通话
+
+- 现象（实机反馈）：上一通在通话页按过扬声器后，下一通接通时有时默认仍是扬声器（多次实验间歇出现）；同时锁屏 CallKit 系统界面的扬声器/键盘旧问题反馈仍存在。
+- 根因：v0.9.16 新增的 `syncSpeakerFromRoute` 在任意 `routeChangeNotification` 都会把实际路由（含上一通残留的 `.speaker`）写回 `speakerOn`。`stop()` 已复位 `speakerOn=false`，但随后拆会话/下一通启动阶段路由变化再次触发同步，把 `speakerOn` 置回 `true`，新通话 `applySpeakerRoute(reason: "start")` 便沿用它，于是默认扬声器。
+- 修复（`CallAudio.swift`）：
+  - 新增 `routeSyncArmed`：仅在 `applySpeakerRoute` / `reconfigureForSpeaker` 之后为 true，`stopInternal` / `prewarm` / `stop` 复位；`syncSpeakerFromRoute` 要求 `routeSyncArmed && callKitOwned && sessionWanted && engine != nil && !recovering` 才采用系统路由，空闲/拆会话/启动阶段的 routeChange 不再影响 `speakerOn`。
+  - `configureSession()` 恢复每次新通话无条件 `overrideOutputAudioPort(speakerOn ? .speaker : .none)`（撤掉 v0.9.16 的 `speakerOn || !callKitOwned` 条件）。
+  - `start()` 在 `!sessionWanted`（全新通话）时清空 `speakerOn` 与 `setSpeakerBoost(false)`，不继承上一通状态。
+- 版本：`MARKETING_VERSION` 0.9.16 → **0.9.17**；提交 `144da92`；CI run 69 一次成功（1m27s）。
+- 产物：`SIMGate-unsigned-ipa/SIMGate-0.9.17-build69.ipa`（1,596,570 B，md5 `76aa46ed0e96a4bbc00d0d98f313e949`，Info.plist `0.9.17` / `69`，SDK `iphoneos27.1`）；二进制字符串校验含 `speaker synced from system route`、`callkit dtmf action`；Release `v0.9.17` 已发布并上传 IPA（asset id 987800866）。
+- 待验证：① 反复「开扬声器→挂断→再接通」应默认听筒；② 锁屏 CallKit 系统界面接听后，扬声器/拨号键盘是否生效（如仍无效，抓通话音频日志看 `route change` / `speaker synced` / `callkit dtmf action` 行）。
+- 不受影响：设备端 0.9.7 与协议不变。

@@ -107,6 +107,7 @@ ios/
 - **配对页不展示热点口令（v0.9.14）**：`PairView` 的「如何配对」不再写死热点名与 WiFi 密码（原来写的是本机部署时的 `Changxing60-OpenWrt` / `12345678`，换一台设备就不对，也不该明文显示），第 1 条改为「手机先连上设备的热点（热点名与密码以部署时设置的为准）」，第 2 条与脚注里的 `192.168.9.1` 改为 `<设备地址>` 占位；服务器地址输入框仍保留默认 `https://192.168.9.1:8443` 作为便捷填充。
 - **多设备配对与切换（v0.9.15）**：本机可同时记住多台已配对设备（各自独立的地址、令牌与固定 CA，存 Keychain `devices`），在 **设置 → 设备顶部（当前设备行）→ 已配对设备** 里点选即切换，不需要重新配对。列表支持左滑改名（别名优先于设备自报名称/主机地址）与删除，「配对新的设备」在弹窗里复用配对页；旧版单设备配对首次启动自动迁移为第一台。切换会完整停掉上一台的 SSE/轮询/音频/来电并重置界面，通话记录与未读角标按设备分开保存；**正在通话中禁止切换、新增或解除当前设备**；401 只清理当前设备并自动回落到下一台。同一时间只连接一台设备，来电、短信与后台保活跟随当前设备。设置 →「解除当前设备配对」只删除当前设备，其余保留并自动切换。
 - **CallKit 系统来电界面的键盘与扬声器（v0.9.16）**：来电从系统 CallKit 界面接听后，锁屏/灵动岛的通话界面里「拨号键盘」与「扬声器」此前无响应。「拨号键盘」是因为 `CXCallUpdate.supportsDTMF` 一直报 `false` 且 `CXPlayDTMFCallAction` 只 `fulfill()` 不转发——现在上报/接通时都声明 `supportsDTMF = true`，`CXPlayDTMFCallAction.digits` 经新增的 `CallKitBridge.onDTMF` → `AppModel.systemDTMFAction` 逐字符走与 App 内键盘相同的 `sendDTMF`（`POST /api/v1/call/dtmf`）。「扬声器」按钮由系统直接翻转 `AVAudioSession` 路由，没有 delegate 回调——现在 `CallAudio` 在 `routeChangeNotification` 里用 `syncSpeakerFromRoute` 采用系统实际路由（内置扬声器/听筒）同步 `speakerOn` 与下行免提增益，`configureSession` 在 CallKit 接管会话后不再用 `.none` 抢回听筒。日志新增 `callkit dtmf action …` 与 `speaker synced from system route: …`。
+- **扬声器状态跨通话修复（v0.9.17）**：上一通在通话页按过扬声器后，下一通接通时偶尔仍默认扬声器。根因是 v0.9.16 的 `syncSpeakerFromRoute` 在任意 `routeChangeNotification` 都会把实际路由写回 `speakerOn`：`stop()` 虽已复位，但拆会话/下一通启动阶段残留的 `.speaker` 路由触发 routeChange，又把 `speakerOn` 同步回 `true`。现新增 `routeSyncArmed`，仅在 `applySpeakerRoute` / `reconfigureForSpeaker` 之后的活动通话内、且 `callKitOwned && sessionWanted && engine != nil && !recovering` 时采用系统路由；`stopInternal` / `prewarm` / `stop` 复位该标志；`configureSession` 恢复每次新通话强制 `overrideOutputAudioPort(speakerOn ? .speaker : .none)`；`start()` 在 `!sessionWanted` 时清空 `speakerOn` 与免提增益。
 - **未读角标**：App 图标角标 = 未读短信数 + 未查看未接来电数（「信息」/「最近通话」标签也会显示各自数量）。打开某个会话会清除该会话的未读短信；打开「最近通话」标签会清除未接来电角标。未读状态保存在本机（设备 API 没有标记已读接口）：新版本首次启动会把当时已有短信视为已读，之后到达的新短信才计数；没有被 App 读取过的设备短信会按设备未读标记计入。
 - **联系人**：底部「联系人」页首次打开时点「允许访问联系人」（或在「设置 → 联系人」授权）。授权后可搜索姓名/号码，进入联系人详情对任一号码点「呼叫」或「信息」；选「信息」会切到「信息」标签并直接打开该号码的会话、弹出键盘。设置里可查看已读取数量、重新读取，未授权时可跳到系统设置开启。联系人只在本机读取（`CNContactStore`，只读权限），不会上传给设备或网络。
 - **在系统通讯录里用 SIMGate**：iOS 不允许第三方 App 取代系统「电话 / 信息」（国行更不支持改默认拨号/短信 App），所以系统联系人卡片上的电话/信息按钮仍然走系统。替代做法：系统「通讯录」→ 打开联系人 → **共享联系人** → 在分享面板里选 **SIMGate** → 选号码点「呼叫」或「发信息」，会自动切回 SIMGate 完成操作（拨打立即外呼；发信息直接进入会话并聚焦输入框）。分享面板里的 SIMGate 需要先安装 v0.7.0 及以上版本并至少启动过一次。
@@ -118,7 +119,7 @@ ios/
 ### 省电模式与版本号
 
 - **省电模式**（「设置 → 连接 → 省电模式」，默认关闭）：关闭时固定每 2 秒轮询一次 `/status`，和之前行为一致；开启后由 SSE 事件流驱动即时更新，**空闲时每 15 秒、通话中每 1 秒**才查询设备（空闲时短信约每 45 秒、设备信息约每 90 秒刷新一次），可明显减少后台唤醒和耗电。代价是事件流若异常断开，最多晚约 15 秒才由轮询兜底恢复。
-- **版本号与构建号**：`MARKETING_VERSION`（当前 `0.9.16`）在 Xcode 工程中维护；每次 GitHub Actions 构建会用运行序号覆盖 `CURRENT_PROJECT_VERSION`。安装新 IPA 后到「设置 → 关于」查看 `版本` 与 `构建号`：构建号变了就说明新包已覆盖安装成功；没变则是 Sideloadly 没有覆盖或装的还是旧包。
+- **版本号与构建号**：`MARKETING_VERSION`（当前 `0.9.17`）在 Xcode 工程中维护；每次 GitHub Actions 构建会用运行序号覆盖 `CURRENT_PROJECT_VERSION`。安装新 IPA 后到「设置 → 关于」查看 `版本` 与 `构建号`：构建号变了就说明新包已覆盖安装成功；没变则是 Sideloadly 没有覆盖或装的还是旧包。
 
 ### 已知限制
 
