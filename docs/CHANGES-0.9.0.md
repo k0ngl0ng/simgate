@@ -332,3 +332,14 @@
 - 产物：`SIMGate-unsigned-ipa/SIMGate-0.9.17-build69.ipa`（1,596,570 B，md5 `76aa46ed0e96a4bbc00d0d98f313e949`，Info.plist `0.9.17` / `69`，SDK `iphoneos27.1`）；二进制字符串校验含 `speaker synced from system route`、`callkit dtmf action`；Release `v0.9.17` 已发布并上传 IPA（asset id 987800866）。
 - 待验证：① 反复「开扬声器→挂断→再接通」应默认听筒；② 锁屏 CallKit 系统界面接听后，扬声器/拨号键盘是否生效（如仍无效，抓通话音频日志看 `route change` / `speaker synced` / `callkit dtmf action` 行）。
 - 不受影响：设备端 0.9.7 与协议不变。
+
+## 30. 设备端 v0.9.8（2027-01-02）：后台一键生成配对码
+
+- 需求：配对码此前只能 SSH 进设备跑 `simgated pair`，希望在 8443 后台页面点按钮出码。
+- 设备端（`internal/server/server.go`）：新增 `POST /api/v1/pair/code`（`s.auth`，需已配对客户端 token），body 可选 `{"ttl_seconds":N}`（默认 600，钳制 60–3600），调用 `OpenPairWindow` 写同一个 `PairFile`（只存哈希、一次性、覆盖旧码），返回 `{code, expires_at, expires_in}`；诊断日志 `pair code issued by <name> (<id>) ttl=…s expires=…`；`/api/v1/info` 的 `features` 新增 `"pair_code": true`。`const version` 0.9.7 → **0.9.8**。
+- 后台页面（`internal/webui/static/`）：`index.html` 已配对客户端卡片新增「生成配对码」按钮与 `<span id="pair-code-out">`；`app.js` 新增 `generatePairCode()`（`api('api/v1/pair/code', {method:'POST', body: JSON.stringify({ttl_seconds:600})})`，显示 6 位码 + 倒计时 10:00，到点显示「已过期」）；`style.css` 加 `.pair-code-row/.pair-code-out`。PWA 随 simgated 二进制内嵌，升级设备端即生效（8443 页面 & App「设备后台 → SIMGate 设备页」同一页面）。
+- 测试：新增 `internal/server/pair_code_test.go`（未鉴权 401、签发格式/过期时间、用新码能成功配对、默认 TTL 与钳制 60/3600、新码顶掉旧码）；`go vet ./...`、`go test ./...` 全通过。
+- 构建与部署：`bin/simgated-linux-arm64` 9,765,024 B，md5 `0f2121cec85f6b81ab6b6fc08243ccfc`；`install-e5.sh --backup` 装到畅行60（`simgated 0.9.8`，旧 0.9.7 备份 `/root/simgated.prev-7c5623481c3df1da20105b23681a37c4`，`/etc/e5/simgate-backup.tar.gz` 4,380,011 B）；实机端到端验证：临时配对 `tmp-test` → `POST /api/v1/pair/code` 返回 `{"code":"020525","expires_at":…,"expires_in":300}`，默认 TTL 返回 `expires_in:600`，未鉴权 401，随后删除临时客户端并清掉测试配对码。
+- 限制：全新设备没有任何已配对客户端时，首次配对仍需命令行 `simgated pair`。
+- 仅设备端 + 内嵌 PWA；iOS App 与协议其余部分不变，无需重新配对（现有 token 继续有效，刷新 8443 页面即可看到按钮）。
+

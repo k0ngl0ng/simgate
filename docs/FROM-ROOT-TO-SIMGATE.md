@@ -1,7 +1,7 @@
 # 从零开始：root → 刷 OpenWrt → 部署 SIMGate（家用电脑完整流程）
 
 > 适用：一台**家用 Windows 电脑** + 一台**未 root 的 ZTE 7552N 畅行60**（UMS9620 / Android 13 / A/B 双槽 / UFS）
-> 走完本文：Android 上拿到 root → 内置分区装 OpenWrt 25.12.5（e5root 16 GiB，Android 保留）→ 设备端 `simgated` 0.9.7 →（可选）UFI-TOOLS 2333 → iPhone 装 SIMGate 0.9.17 并配对。
+> 走完本文：Android 上拿到 root → 内置分区装 OpenWrt 25.12.5（e5root 16 GiB，Android 保留）→ 设备端 `simgated` 0.9.8 →（可选）UFI-TOOLS 2333 → iPhone 装 SIMGate 0.9.17 并配对。
 > 基线快照：2027-01-01。相关：[`DEVICE-FLASH-RESTORE.md`](DEVICE-FLASH-RESTORE.md)（升级/重刷后恢复）、[`DEVICE-DEPLOY.md`](DEVICE-DEPLOY.md)（simgated 细节）、[`CHANGXING60-RUNBOOK.md`](CHANGXING60-RUNBOOK.md)（系统/OpenClash/排错）、[`../ios/README.md`](../ios/README.md)（App 说明）。
 
 ## 0. 流程总览
@@ -10,7 +10,7 @@
 |---|---|---|---|
 | A | BROM 关 AVB + Magisk 补 boot | `spd_dump.exe`、Magisk APK | `adb shell su -c id` → `uid=0(root)` |
 | B | 刷 OpenWrt 到内置分区 | `OpenWrt-Installer.py/.exe` + r20261224 安装包 | 热点 `Changxing60-OpenWrt`，`http://192.168.9.1` 可开 |
-| C | 部署 `simgated` 0.9.7 | Go（或预编译二进制）、`install-e5.sh` | `simgated version` → 0.9.7，8080/8443 在听 |
+| C | 部署 `simgated` 0.9.8 | Go（或预编译二进制）、`install-e5.sh` | `simgated version` → 0.9.8，8080/8443 在听 |
 | D | （可选）UFI-TOOLS 插件 + QCI 补丁 | apk + `patch_ufi_133.py` | `:2333` 页面「QCI：9 ⬇️ 500Mbps ⬆️ 100Mbps」 |
 | E | iPhone 装 App 并配对 | Sideloadly + IPA | 「设置 → 关于」为 0.9.17 / 69，可拨可收短信 |
 | F | 留底备份 | tar + plink | `/etc/e5/*.tar.gz` 与 PC 副本齐全 |
@@ -91,7 +91,7 @@ PowerShell 里把 `C:/` 写成 `C:\`、把 `$VAR` 写成 `$env:VAR` 或直接写
 | `$CX/ufi/run_read.sh` / `run_flash.sh` / `run_flash2.sh` / `run_boot.sh` | — | BROM 读取/关 AVB/第二台全量备份/写 boot 的现成脚本 |
 | `$CX/ufi/backup/`、`backup2/` | 原厂分区镜像 | 已刷过的两台机器的备份（**含设备身份信息，勿公开**） |
 | `$CX/ufi/patched.img` | 67,108,864 B | 第一台 `boot_b` 的 Magisk 修补镜像（**只对第一台有效，新机勿直接套用**） |
-| `$SG/bin/simgated-linux-arm64` | 9,765,024 B，md5 `7c5623481c3df1da20105b23681a37c4` | 设备端 0.9.7 预编译二进制（**不入库**，其他电脑按 §4.2 自编译或从本机拷） |
+| `$SG/bin/simgated-linux-arm64` | 9,765,024 B，md5 `0f2121cec85f6b81ab6b6fc08243ccfc` | 设备端 0.9.8 预编译二进制（**不入库**，其他电脑按 §4.2 自编译或从本机拷） |
 | `$SG/deploy/install-e5.sh`、`simgated-e5.init` | — | 设备端安装脚本 / procd 启动脚本 |
 | `$SG/deploy/ufi/patch_ufi_133.py` | — | UFI QCI 补丁（幂等，`--revert` 可还原） |
 | `$SG/SIMGate-unsigned-ipa/SIMGate-0.9.17-build69.ipa` | 1,596,570 B，md5 `76aa46ed0e96a4bbc00d0d98f313e949` | iOS 安装包（已被 `.gitignore` 忽略，Release 同款） |
@@ -324,7 +324,7 @@ fw4 check
 
 ---
 
-## 4. 阶段 C：部署设备端 `simgated` 0.9.7
+## 4. 阶段 C：部署设备端 `simgated` 0.9.8
 
 ### 4.1 自检 e5 固件部件（缺一个都别往下走）
 
@@ -346,7 +346,7 @@ arecord -l | grep -E "hw:0,(9|18)" || echo "没有 e5 语音设备，这不是 e
 
 ### 4.2 二进制（本机已编好；需要重编再看）
 
-本机预编译：`$SG/bin/simgated-linux-arm64`（0.9.7，9,765,024 B，md5 `7c5623481c3df1da20105b23681a37c4`）。换电脑/改代码后按下面重编：
+本机预编译：`$SG/bin/simgated-linux-arm64`（0.9.8，9,765,024 B，md5 `0f2121cec85f6b81ab6b6fc08243ccfc`）。换电脑/改代码后按下面重编：
 
 ```sh
 W="$WS/_gotool"
@@ -419,10 +419,10 @@ sed -i 's/-name "Changxing-60"/-name "新名字"/' /etc/init.d/simgated
 
 ```sh
 MSYS_NO_PATHCONV=1 plink -batch -pw root root@192.168.9.1 '
-/usr/bin/simgated version              # simgated 0.9.7
+/usr/bin/simgated version              # simgated 0.9.8
 pidof simgated
 wget -qO- "http://127.0.0.1:8080/api/v1/info?nc=$RANDOM" | head -c 500
-# 期望含 "version":"0.9.7","backend":"e5","audio":true,"https":"8443",features 里 battery/sms_card/audio_enc/idempotency 为 true
+# 期望含 "version":"0.9.8","backend":"e5","audio":true,"https":"8443",features 里 battery/sms_card/pair_code/audio_enc/idempotency 为 true
 logread -e simgated | tail -15
 wget -qS -O /dev/null http://127.0.0.1:8443/ 2>&1 | head -3   # 明文 HTTP 列 8443 应 302 到 https
 uci show e5-audio | grep -E "enabled|volume"
@@ -441,7 +441,7 @@ MSYS_NO_PATHCONV=1 plink -batch -pw root root@192.168.9.1 "/usr/bin/simgated pai
 # 打印 6 位配对码，同时写 /tmp/simgate-pair.json（默认 120 秒有效，-ttl 3600 延长到 1 小时）
 ```
 
-配对码只落盘哈希、一次性使用；配对后设备给每个客户端发独立 Bearer token（只存 SHA-256）。同一 PWA/App 重新配对带 `instance` 会**顶替**自己的旧记录（设备端 0.9.6+）。
+配对码只落盘哈希、一次性使用；配对后设备给每个客户端发独立 Bearer token（只存 SHA-256）。**0.9.8+ 已配对后免命令行**：8443 后台「设备 → 已配对客户端 → 生成配对码」一键出码（`POST /api/v1/pair/code`，默认 600 秒、范围 60–3600；App 内「设置 → 设备后台 → SIMGate 设备页」同一按钮）。同一 PWA/App 重新配对带 `instance` 会**顶替**自己的旧记录（设备端 0.9.6+）。
 
 ---
 
@@ -549,7 +549,7 @@ cd / && tar -czf /etc/e5/ufi-backup.tar.gz \
 | 拨 `10010` / 打本机号码 | 听回铃音、通话双向有声、静音/免提/键盘 DTMF/挂断正常 |
 | 发一条短信 / 收一条 | 会话正常，去电气泡；双卡设备输入框上方出现「发送卡：卡1/卡2」分段选择（卡在短信会话里选，拨号选卡暂不支持） |
 | 设备后台 | 设置 → 连接 →「设备后台」：SIMGate 设备页（8443 免配对直进）/ UFI 工具台（2333 自动 admin 登录或登录一次持久化） |
-| 设备上 | `simgated version` → 0.9.7；`wget -qO- http://127.0.0.1:8080/api/v1/sim` 返回槽位；`/api/v1/battery` 返回电量 |
+| 设备上 | `simgated version` → 0.9.8；`wget -qO- http://127.0.0.1:8080/api/v1/sim` 返回槽位；`/api/v1/battery` 返回电量 |
 
 ---
 
@@ -644,7 +644,7 @@ simgated 单组件回滚：`sh /tmp/install-e5.sh --rollback`（恢复 `/root/si
 
 ```
 simgate/                                   SIMGate 仓库（k0ngl0ng/simgate）
-  bin/simgated-linux-arm64                 设备端 0.9.7 预编译（9,765,024 B，md5 7c5623481c3df1da20105b23681a37c4；不入库）
+  bin/simgated-linux-arm64                 设备端 0.9.8 预编译（9,765,024 B，md5 0f2121cec85f6b81ab6b6fc08243ccfc；不入库）
   deploy/install-e5.sh                     设备端安装/升级/回滚脚本
   deploy/simgated-e5.init                  设备端 procd 启动脚本（-name "Changxing-60" 在这里改）
   deploy/ufi/patch_ufi_133.py              UFI QCI 补丁（幂等）

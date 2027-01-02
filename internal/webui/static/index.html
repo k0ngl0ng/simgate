@@ -189,7 +189,11 @@
         <div class="card">
           <h3>已配对客户端</h3>
           <ul id="client-list" class="client-list"></ul>
-          <p class="tiny">移除后需要重新配对。配对码：在设备终端执行 <code>simgated pair</code>。</p>
+          <div class="pair-code-row">
+            <button class="btn primary sm" id="gen-pair-code" type="button">生成配对码</button>
+            <span class="pair-code-out" id="pair-code-out"></span>
+          </div>
+          <p class="tiny" id="pair-code-hint">点击生成 6 位配对码（10 分钟内有效，一次性使用，新码会顶掉旧码）；没有已配对设备时仍可在设备终端执行 <code>simgated pair</code>。</p>
         </div>
         <div class="card">
           <h3>来电推送（Web Push）</h3>

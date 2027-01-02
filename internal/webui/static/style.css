@@ -194,3 +194,6 @@ input:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,va
   font-size:10px;font-weight:700;display:flex;align-items:center;justify-content:center;line-height:1}
 
 #toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);background:#111827;color:#fff;padding:9px 16px;border-radius:999px;font-size:13px;z-index:50;box-shadow:var(--shadow);max-width:88vw;text-align:center}
+/* ---------- admin: one-click pair code ---------- */
+.pair-code-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0 6px}
+.pair-code-out{font-variant-numeric:tabular-nums;font-size:20px;font-weight:700;letter-spacing:.1em}

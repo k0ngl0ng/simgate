@@ -30,7 +30,7 @@
 
 | 文件 | 大小 | 内容 |
 |---|---|---|
-| `/etc/e5/simgate-backup.tar.gz` | 4,378,842 B（2026-01-02 升级 --backup 刷新；含 0.9.7 二进制；`/etc/simgate` 已清理掉早期手工部署的 `simgated.bak.old` / `simgated.bak.prev`） | `etc/config/` 全部、`etc/simgate/`（`state.json` + `tls/` CA 与证书）、`etc/sysupgrade.conf`、`etc/init.d/simgated`、`etc/rc.d/S95simgated`、`etc/rc.d/K10simgated`、`usr/bin/simgated` |
+| `/etc/e5/simgate-backup.tar.gz` | 4,380,011 B（2026-01-02 升级 --backup 刷新；含 0.9.8 二进制；`/etc/simgate` 已清理掉早期手工部署的 `simgated.bak.old` / `simgated.bak.prev`） | `etc/config/` 全部、`etc/simgate/`（`state.json` + `tls/` CA 与证书）、`etc/sysupgrade.conf`、`etc/init.d/simgated`、`etc/rc.d/S95simgated`、`etc/rc.d/K10simgated`、`usr/bin/simgated` |
 | `/etc/e5/openclash-backup.tar.gz` | 22.7 MB | `etc/openclash/`（内核 `core/clash_meta`、`config/kitty.yaml`、自定义规则等）、`etc/config/openclash`、`etc/init.d/openclash` |
 | `/etc/e5/ufi-backup.tar.gz` | 124.5 KB | UFI-TOOLS 插件的 `etc/config/ufi_tools`、`etc/ufi-tools/`、`etc/init.d/ufi-tools`、rc.d 链接、**补丁版** `main.js`/`index.html`、`socket.so`（详见 [`DEVICE-FLASH-RESTORE.md`](DEVICE-FLASH-RESTORE.md)） |
 | `/etc/e5/ufi-tools-1.3.3-r15.apk` / `ufi-patch-1.3.3.py` | 3.2 MB / — | UFI-TOOLS 1.3.3-r15 离线安装包（同 Release `vendor-ufi-tools-1.3.3-r15`）与其前端 QCI 补丁脚本（幂等） |
@@ -43,7 +43,7 @@
 
 ### 1.3 SIMGate 运行信息
 
-- 二进制：`/usr/bin/simgated`（linux/arm64，Go 交叉编译 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/simgated.new ./cmd/simgated`；当前版本 0.9.7（2026-01-02 安装，md5 `7c5623481c3df1da20105b23681a37c4`，旧 0.9.6 备份 `/root/simgated.prev-8583751d5188b3905522f3e5220389d3`），`simgated version` 可核对；`/etc/simgate/webpush/` 存 VAPID 密钥与订阅）
+- 二进制：`/usr/bin/simgated`（linux/arm64，Go 交叉编译 `CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/simgated.new ./cmd/simgated`；当前版本 0.9.8（2026-01-02 安装，md5 `0f2121cec85f6b81ab6b6fc08243ccfc`，旧 0.9.7 备份 `/root/simgated.prev-7c5623481c3df1da20105b23681a37c4`，旧 0.9.6 备份 `/root/simgated.prev-8583751d5188b3905522f3e5220389d3`），`simgated version` 可核对；`/etc/simgate/webpush/` 存 VAPID 密钥与订阅）
 - 安装/升级/回滚：`deploy/install-e5.sh`（设备上 `sh /tmp/install-e5.sh /tmp/simgated.new --backup`；`--rollback` 回滚到 `/root/simgated.prev-<md5>`），上传与验收步骤见 [`DEVICE-DEPLOY.md`](DEVICE-DEPLOY.md)
 - 音频配置 `/etc/config/e5-audio`：`enabled='1'`、`volume='5'`、`call_volume='15'`（通话最大音量；`volume` 为媒体/铃声档），安装脚本会写；升级后 `uci show e5-audio` 核对
 - 启动脚本：`/etc/init.d/simgated`（procd，`START=95`，开机自启 `S95simgated`），实际命令：
@@ -53,7 +53,7 @@
 - 同进程同时监听 HTTPS `:8443`（本地 CA 在 `/etc/simgate/tls/`：`ca.crt`、`ca.key`、`server.crt`、`server.key`；SAN 变化或 30 天内过期会自动签服务器证书，CA 不变）
 - 状态/配对客户端：`/etc/simgate/state.json`（恢复它旧配对继续有效，iOS 无需重新信任 CA）
 - 引导页：`http://192.168.9.1:8080/setup`；API：`:8080`；HTTPS：`:8443`
-- 生成配对码：`/usr/bin/simgated pair -ttl 3600`（默认 120 秒）
+- 生成配对码：`/usr/bin/simgated pair -ttl 3600`（默认 120 秒）；已配对后可免命令行——打开 8443 后台「设备 → 已配对客户端 → 生成配对码」，或 App 内「设置 → 设备后台 → SIMGate 设备页」点同一按钮（`POST /api/v1/pair/code`，v0.9.8+）
 - 日志：`logread -e simgated`
 - 诊断：`GET /api/v1/diag`（需 token）
 
@@ -70,7 +70,7 @@
 ### 1.5 iOS App
 
 - 源码 `ios/`，CI `.github/workflows/ios.yml`（`macos-15-intel`）打未签名 IPA，版本 `MARKETING_VERSION` 在 pbxproj，构建号 = Actions run 序号。
-- 当前发布：**v0.9.17 build 69（修复上一通打开扬声器后下一通有时默认仍是扬声器：仅活动通话内采用系统路由；此前 v0.9.16 CallKit 系统通话界面的「拨号键盘」「扬声器」修复：supportsDTMF=true + CXPlayDTMFCallAction 转发 DTMF；routeChange 同步系统扬声器路由；此前 v0.9.15 多设备配对记忆与切换、v0.9.14 配对页不再显示热点口令、v0.9.13 拨号/通话页设备电量、短信卡1/卡2 选择，v0.9.12 设备后台内嵌，v0.9.11 配对带实例 ID；设备端二进制 0.9.7（电量 / 双卡短信接口 / LYM-10K 音频支持）已装到畅行60（2026-01-02），另装有 UFI-TOOLS 1.3.3-r15 插件）** — https://github.com/k0ngl0ng/simgate/releases/tag/v0.9.17
+- 当前发布：**v0.9.17 build 69（修复上一通打开扬声器后下一通有时默认仍是扬声器：仅活动通话内采用系统路由；此前 v0.9.16 CallKit 系统通话界面的「拨号键盘」「扬声器」修复：supportsDTMF=true + CXPlayDTMFCallAction 转发 DTMF；routeChange 同步系统扬声器路由；此前 v0.9.15 多设备配对记忆与切换、v0.9.14 配对页不再显示热点口令、v0.9.13 拨号/通话页设备电量、短信卡1/卡2 选择，v0.9.12 设备后台内嵌，v0.9.11 配对带实例 ID；设备端二进制 0.9.8（电量 / 双卡短信接口 / LYM-10K 音频支持 / 后台一键出码接口）已装到畅行60（2026-01-02），另装有 UFI-TOOLS 1.3.3-r15 插件）** — https://github.com/k0ngl0ng/simgate/releases/tag/v0.9.17
 - 本地 IPA 存档：`SIMGate-unsigned-ipa/SIMGate-0.9.17-build69.ipa`（1,596,570 B，md5 `76aa46ed0e96a4bbc00d0d98f313e949`；已被 `.gitignore` 忽略，只通过 Release 分发）
 - Sideloadly 安装时 **Bundle ID 必须保持 `com.simgate.app`**（分享扩展是 `com.simgate.app.share`，改主 ID 扩展装不上）；免费 Apple ID 签名 7 天需重装。
 
@@ -242,7 +242,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" \
      "http://192.168.9.1:8080/api/v1/call/hangup?id=<call-id>"
 ```
 
-iPhone 侧：连热点 → 打开 SIMGate → 「设置 → 关于」应为 `0.9.17 / 69`（设备端 `simgated version` 为 0.9.6，待升 0.9.7） → 拨 10010 测双向语音（加密帧，应正常出声）、静音、免提、DTMF 键盘 → 来电测锁屏/后台全屏（CallKit，设置可开关）→ 发一条短信 / 收一条短信 → 联系人页授权读通讯录 → 系统通讯录「共享联系人 → SIMGate」。
+iPhone 侧：连热点 → 打开 SIMGate → 「设置 → 关于」应为 `0.9.17 / 69`（设备端 `simgated version` 为 0.9.8） → 拨 10010 测双向语音（加密帧，应正常出声）、静音、免提、DTMF 键盘 → 来电测锁屏/后台全屏（CallKit，设置可开关）→ 发一条短信 / 收一条短信 → 联系人页授权读通讯录 → 系统通讯录「共享联系人 → SIMGate」。
 
 ---
 

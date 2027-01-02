@@ -318,6 +318,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/audio/out", s.auth(s.handleAudioOut))
 	s.mux.HandleFunc("POST /api/v1/audio/in", s.auth(s.handleAudioIn))
 	s.mux.HandleFunc("GET /api/v1/clients", s.auth(s.handleClients))
+	s.mux.HandleFunc("POST /api/v1/pair/code", s.auth(s.handlePairCode))
 	s.mux.HandleFunc("DELETE /api/v1/clients/{id}", s.auth(s.handleClientDelete))
 	s.mux.HandleFunc("GET /api/v1/diag", s.auth(s.handleDiag))
 	s.mux.HandleFunc("GET /api/v1/push/key", s.auth(s.handlePushKey))
@@ -639,6 +640,7 @@ func (s *Server) handleInfo(w http.ResponseWriter, r *http.Request) {
 			"idempotency": true,
 			"battery":     true,
 			"sms_card":    s.smsCardSupported(),
+			"pair_code":   true,
 		},
 	})
 }
@@ -1100,6 +1102,44 @@ func (s *Server) handleDTMF(w http.ResponseWriter, r *http.Request, c *Client) {
 	}
 	s.diagf("dtmf %s on %s by %s ok", req.Digit, req.ID, c.Name)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handlePairCode opens a fresh one-shot pairing window on behalf of an
+// already-paired client (the admin page's "生成配对码" button). It is the
+// HTTP equivalent of running `simgated pair`: the new code replaces any
+// previous window and is consumed by the next successful POST /api/v1/pair.
+func (s *Server) handlePairCode(w http.ResponseWriter, r *http.Request, c *Client) {
+	var req struct {
+		TTLSeconds int `json:"ttl_seconds"`
+	}
+	if r.ContentLength != 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "请求格式错误: "+err.Error())
+			return
+		}
+	}
+	ttl := req.TTLSeconds
+	if ttl <= 0 {
+		ttl = 600
+	}
+	if ttl < 60 {
+		ttl = 60
+	}
+	if ttl > 3600 {
+		ttl = 3600
+	}
+	pc, err := s.OpenPairWindow(time.Duration(ttl) * time.Second)
+	if err != nil {
+		s.diagf("pair code issue failed by %s: %v", c.Name, err)
+		writeErr(w, http.StatusInternalServerError, "生成配对码失败")
+		return
+	}
+	s.diagf("pair code issued by %s (%s) ttl=%ds expires=%d", c.Name, c.ID, ttl, pc.Expires)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code":       pc.Code,
+		"expires_at": pc.Expires,
+		"expires_in": ttl,
+	})
 }
 
 func (s *Server) handleClients(w http.ResponseWriter, r *http.Request, c *Client) {

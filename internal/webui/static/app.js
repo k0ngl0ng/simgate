@@ -439,6 +439,26 @@ function renderClients() {
   });
 }
 
+let pairCodeTimer = null;
+async function generatePairCode() {
+  const out = $('pair-code-out');
+  if (!out) return;
+  try {
+    const r = await api('api/v1/pair/code', { method: 'POST', body: JSON.stringify({ ttl_seconds: 600 }) });
+    let left = r.expires_in || 600;
+    const render = () => {
+      if (left <= 0) { out.textContent = '已过期'; if (pairCodeTimer) { clearInterval(pairCodeTimer); pairCodeTimer = null; } return; }
+      out.textContent = (r.code || '') + ' · ' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
+    };
+    render();
+    if (pairCodeTimer) clearInterval(pairCodeTimer);
+    pairCodeTimer = setInterval(() => { left--; render(); }, 1000);
+    toast('配对码已生成：' + r.code, 3500);
+  } catch (e) {
+    toast('生成配对码失败：' + ((e && e.message) || e), 4000);
+  }
+}
+
 /* ---------------------------------------------------------------- actions */
 async function doPair() {
   const code = $('pair-code').value.replace(/\D/g, '');
@@ -1061,6 +1081,7 @@ function bindUI() {
   $('push-enable').onclick = enablePush;
   $('push-disable').onclick = disablePush;
   $('push-test').onclick = testPush;
+  $('gen-pair-code').onclick = generatePairCode;
   $('pair-btn').onclick = doPair;
   $('pair-code').addEventListener('input', () => {
     const el = $('pair-code');

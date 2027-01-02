@@ -13,6 +13,20 @@ simgated pair            # 写 /tmp/simgate-pair.json：{"code_hash":"<sha256 he
 码 6 位数字，默认 120 秒有效，一次使用后立即删除。**配对码文件只保存哈希**
 （`sha256("simgate-pair/v1:" + code)`），不落盘明文；码本身只打印在生成它的终端上。
 
+### 1.1.1 由已配对客户端生成配对码（v0.9.8+）
+
+```
+POST /api/v1/pair/code
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{"ttl_seconds": 600}        // 可选，缺省 600，范围 60–3600
+→ 200 {"code":"042391","expires_at":1798869033,"expires_in":600}
+```
+
+与设备本地执行 `simgated pair` 等效：覆盖写入 `PairFile`（只存哈希），旧码立即失效；一次性，配对成功后删除。
+8443 后台「设备 → 已配对客户端 → 生成配对码」按钮调用此接口，因此没有已配对客户端的新设备首次配对仍需命令行出码。
+
 ### 1.2 配对
 
 ```
@@ -62,7 +76,7 @@ Authorization: Bearer <token>
  "features":{"hold":true,"sms_delete":true,"region":true,"audio_enc":true,"idempotency":true,"battery":true,"sms_card":true}}
 ```
 
-`features` 告知客户端可选能力：`hold`（通话保持/恢复）、`sms_delete`（删除模块侧短信）、`region`（离线归属地查询）、`audio_enc`（语音音频 v2 端到端加密帧，见 §4）、`idempotency`（`POST /sms` 与 `POST /call/dial` 支持 `request_id` 幂等，见下）、`battery`（`/status` 带 `battery`，并有 `/api/v1/battery`）、`sms_card`（`POST /api/v1/sms` 支持 `card` 指定卡一/卡二，v0.9.7+，E5 后端）。
+`features` 告知客户端可选能力：`hold`（通话保持/恢复）、`sms_delete`（删除模块侧短信）、`region`（离线归属地查询）、`audio_enc`（语音音频 v2 端到端加密帧，见 §4）、`idempotency`（`POST /sms` 与 `POST /call/dial` 支持 `request_id` 幂等，见下）、`battery`（`/status` 带 `battery`，并有 `/api/v1/battery`）、`sms_card`（`POST /api/v1/sms` 支持 `card` 指定卡一/卡二，v0.9.7+，E5 后端）、`pair_code`（`POST /api/v1/pair/code` 后台生成配对码，v0.9.8+）。
 
 ### GET /api/v1/status
 

@@ -170,6 +170,7 @@ LYM-10K（同平台 E5 固件，`profile=lym10k`）也用 `-modem e5`，启动�
 | GET | `/api/v1/info` | 设备信息（无需鉴权）：含 `backend`、`paired`、`audio`（后端是否提供语音 PCM）、`https`（HTTPS 端口） |
 | GET | `/ca.crt`、`/setup` | 本地 CA 证书（无鉴权，供手机安装信任）/ 中文 HTTPS 开启引导页 |
 | POST | `/api/v1/pair` | `{code,name}` → `{token}` |
+| POST | `/api/v1/pair/code` | 需 token（v0.9.8+）：`{ttl_seconds?}` → `{code,expires_at,expires_in}`，后台一键生成配对码（默认 600 秒，60–3600） |
 | GET | `/api/v1/status` | 基带状态、活动通话、设备电量（`battery`）、中继状态 |
 | GET | `/api/v1/battery` | 设备电量 `{present,percent,charging,plugged,status}`（读 `/sys/class/power_supply`） |
 | GET | `/api/v1/sim` | SIM 槽位与当前激活卡（`active`/`dual_sim`/`slots`，v0.9.7） |
