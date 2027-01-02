@@ -78,7 +78,7 @@ final class LiveCommKitBridge: NSObject, ConversationManagerDelegate, @unchecked
                 if let early,
                    let conversation = self.manager.conversations.first(where: { $0.uuid == uuid }) {
                     self.manager.reportConversationEvent(
-                        .conversationEnded(Date(), reason: early), for: conversation)
+                        .conversationEnded(Date(), early), for: conversation)
                 }
                 completion(nil)
             } catch {
@@ -101,7 +101,7 @@ final class LiveCommKitBridge: NSObject, ConversationManagerDelegate, @unchecked
                 self.pendingEnd.removeValue(forKey: uuid)
                 self.lock.unlock()
                 self.manager.reportConversationEvent(
-                    .conversationEnded(Date(), reason: reason), for: conversation)
+                    .conversationEnded(Date(), reason), for: conversation)
             } else {
                 self.lock.lock()
                 if self.reporting.contains(uuid) { self.pendingEnd[uuid] = reason }
